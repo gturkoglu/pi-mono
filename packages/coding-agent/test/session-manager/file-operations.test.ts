@@ -1,8 +1,10 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { mkdirSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ENV_AGENT_DIR } from "../../src/config.js";
 import { findMostRecentSession, loadEntriesFromFile, SessionManager } from "../../src/core/session-manager.js";
+import { SessionsDb } from "../../src/core/sessions-db.js";
 
 describe("loadEntriesFromFile", () => {
 	let tempDir: string;
@@ -126,83 +128,72 @@ describe("findMostRecentSession", () => {
 	});
 });
 
-describe("SessionManager.setSessionFile with corrupted files", () => {
-	let tempDir: string;
+describe("SessionManager.importFromJsonl", () => {
+	let agentDir: string;
 
 	beforeEach(() => {
-		tempDir = join(tmpdir(), `session-test-${Date.now()}`);
-		mkdirSync(tempDir, { recursive: true });
+		agentDir = join(tmpdir(), `pi-agent-test-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+		mkdirSync(agentDir, { recursive: true });
+		process.env[ENV_AGENT_DIR] = agentDir;
+		SessionsDb.closeAll();
 	});
 
 	afterEach(() => {
-		rmSync(tempDir, { recursive: true, force: true });
+		SessionsDb.closeAll();
+		delete process.env[ENV_AGENT_DIR];
+		rmSync(agentDir, { recursive: true, force: true });
 	});
 
-	it("truncates and rewrites empty file with valid header", () => {
-		const emptyFile = join(tempDir, "empty.jsonl");
-		writeFileSync(emptyFile, "");
-
-		const sm = SessionManager.open(emptyFile, tempDir);
-
-		// Should have created a new session with valid header
-		expect(sm.getSessionId()).toBeTruthy();
-		expect(sm.getHeader()).toBeTruthy();
-		expect(sm.getHeader()?.type).toBe("session");
-
-		// File should now contain a valid header
-		const content = readFileSync(emptyFile, "utf-8");
-		const lines = content.trim().split("\n").filter(Boolean);
-		expect(lines.length).toBe(1);
-		const header = JSON.parse(lines[0]);
-		expect(header.type).toBe("session");
-		expect(header.id).toBe(sm.getSessionId());
-	});
-
-	it("truncates and rewrites file without valid header", () => {
-		const noHeaderFile = join(tempDir, "no-header.jsonl");
-		// File with messages but no session header (corrupted state)
+	it("imports a valid session and can be opened by id", async () => {
+		const file = join(agentDir, "session.jsonl");
 		writeFileSync(
-			noHeaderFile,
-			'{"type":"message","id":"abc","parentId":"orphaned","timestamp":"2025-01-01T00:00:00Z","message":{"role":"assistant","content":"test"}}\n',
+			file,
+			'{"type":"session","id":"abc","timestamp":"2025-01-01T00:00:00Z","cwd":"/tmp"}\n' +
+				'{"type":"message","id":"1","parentId":null,"timestamp":"2025-01-01T00:00:01Z","message":{"role":"user","content":"hi","timestamp":1}}\n' +
+				'{"type":"message","id":"2","parentId":"1","timestamp":"2025-01-01T00:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"hello"}],"api":"test","provider":"test","model":"test","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":2}}\n',
 		);
 
-		const sm = SessionManager.open(noHeaderFile, tempDir);
+		const sessionId = SessionManager.importFromJsonl(file);
+		expect(sessionId).toBe("abc");
 
-		// Should have created a new session with valid header
-		expect(sm.getSessionId()).toBeTruthy();
-		expect(sm.getHeader()).toBeTruthy();
-		expect(sm.getHeader()?.type).toBe("session");
+		const sm = SessionManager.open(sessionId, "/tmp");
+		expect(sm.getSessionId()).toBe("abc");
+		expect(sm.getEntries()).toHaveLength(2);
 
-		// File should now contain only a valid header (old content truncated)
-		const content = readFileSync(noHeaderFile, "utf-8");
-		const lines = content.trim().split("\n").filter(Boolean);
-		expect(lines.length).toBe(1);
-		const header = JSON.parse(lines[0]);
-		expect(header.type).toBe("session");
-		expect(header.id).toBe(sm.getSessionId());
+		const sessions = await SessionManager.list("/tmp");
+		expect(sessions).toHaveLength(1);
+		expect(sessions[0]!.id).toBe("abc");
+		expect(sessions[0]!.legacyPath).toBeDefined();
 	});
 
-	it("preserves explicit session file path when recovering from corrupted file", () => {
-		const explicitPath = join(tempDir, "my-session.jsonl");
-		writeFileSync(explicitPath, "");
+	it("resolves legacy parentSession file path to parent session id", () => {
+		const parentFile = join(agentDir, "parent.jsonl");
+		writeFileSync(
+			parentFile,
+			'{"type":"session","id":"parent","timestamp":"2025-01-01T00:00:00Z","cwd":"/tmp"}\n' +
+				'{"type":"message","id":"1","parentId":null,"timestamp":"2025-01-01T00:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"hi"}],"api":"test","provider":"test","model":"test","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1}}\n',
+		);
+		const childFile = join(agentDir, "child.jsonl");
+		writeFileSync(
+			childFile,
+			`{"type":"session","id":"child","timestamp":"2025-01-02T00:00:00Z","cwd":"/tmp","parentSession":"${parentFile}"}\n` +
+				'{"type":"message","id":"1","parentId":null,"timestamp":"2025-01-02T00:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"child"}],"api":"test","provider":"test","model":"test","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":2}}\n',
+		);
 
-		const sm = SessionManager.open(explicitPath, tempDir);
+		SessionManager.importFromJsonl(parentFile);
+		SessionManager.importFromJsonl(childFile);
 
-		// The session file path should be preserved
-		expect(sm.getSessionFile()).toBe(explicitPath);
+		const smChild = SessionManager.open("child", "/tmp");
+		expect(smChild.getHeader()?.parentSession).toBe("parent");
 	});
 
-	it("subsequent loads of recovered file work correctly", () => {
-		const corruptedFile = join(tempDir, "corrupted.jsonl");
-		writeFileSync(corruptedFile, "garbage content\n");
+	it("throws for empty or invalid files", () => {
+		const empty = join(agentDir, "empty.jsonl");
+		writeFileSync(empty, "");
+		expect(() => SessionManager.importFromJsonl(empty)).toThrow(/empty session file|Invalid or empty session file/);
 
-		// First open recovers the file
-		const sm1 = SessionManager.open(corruptedFile, tempDir);
-		const sessionId = sm1.getSessionId();
-
-		// Second open should load the recovered file successfully
-		const sm2 = SessionManager.open(corruptedFile, tempDir);
-		expect(sm2.getSessionId()).toBe(sessionId);
-		expect(sm2.getHeader()?.type).toBe("session");
+		const noHeader = join(agentDir, "no-header.jsonl");
+		writeFileSync(noHeader, '{"type":"message","id":"1"}\n');
+		expect(() => SessionManager.importFromJsonl(noHeader)).toThrow(/missing header|Invalid or empty session file/);
 	});
 });

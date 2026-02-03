@@ -291,7 +291,7 @@ export interface ExtensionCommandContext extends ExtensionContext {
 		setup?: (sessionManager: SessionManager) => Promise<void>;
 	}): Promise<{ cancelled: boolean }>;
 
-	/** Fork from a specific entry, creating a new session file. */
+	/** Fork from a specific entry, creating a new session. */
 	fork(entryId: string): Promise<{ cancelled: boolean }>;
 
 	/** Navigate to a different point in the session tree. */
@@ -300,8 +300,8 @@ export interface ExtensionCommandContext extends ExtensionContext {
 		options?: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string },
 	): Promise<{ cancelled: boolean }>;
 
-	/** Switch to a different session file. */
-	switchSession(sessionPath: string): Promise<{ cancelled: boolean }>;
+	/** Switch to a different session (by ID). */
+	switchSession(sessionId: string): Promise<{ cancelled: boolean }>;
 }
 
 // ============================================================================
@@ -376,6 +376,9 @@ export interface SessionStartEvent {
 export interface SessionBeforeSwitchEvent {
 	type: "session_before_switch";
 	reason: "new" | "resume";
+	/** Target session ID for resume switches. */
+	targetSessionId?: string;
+	/** @deprecated Legacy JSONL path (no longer emitted by pi). */
 	targetSessionFile?: string;
 }
 
@@ -383,7 +386,7 @@ export interface SessionBeforeSwitchEvent {
 export interface SessionSwitchEvent {
 	type: "session_switch";
 	reason: "new" | "resume";
-	previousSessionFile: string | undefined;
+	previousSessionId: string | undefined;
 }
 
 /** Fired before forking a session (can be cancelled) */
@@ -395,7 +398,7 @@ export interface SessionBeforeForkEvent {
 /** Fired after forking a session */
 export interface SessionForkEvent {
 	type: "session_fork";
-	previousSessionFile: string | undefined;
+	previousSessionId: string | undefined;
 }
 
 /** Fired before context compaction (can be cancelled or customized) */

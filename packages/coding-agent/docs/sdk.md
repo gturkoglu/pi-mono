@@ -85,7 +85,6 @@ interface AgentSession {
   subscribe(listener: (event: AgentSessionEvent) => void): () => void;
   
   // Session info
-  sessionFile: string | undefined;  // undefined for in-memory
   sessionId: string;
   
   // Model control
@@ -103,10 +102,10 @@ interface AgentSession {
   
   // Session management
   newSession(options?: { parentSession?: string }): Promise<boolean>;  // Returns false if cancelled by hook
-  switchSession(sessionPath: string): Promise<boolean>;
+  switchSession(sessionId: string): Promise<boolean>;
   
   // Forking
-  fork(entryId: string): Promise<{ selectedText: string; cancelled: boolean }>;  // Creates new session file
+  fork(entryId: string): Promise<{ selectedText: string; cancelled: boolean }>;  // Creates a new session
   navigateTree(targetId: string, options?: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string }): Promise<{ editorText?: string; cancelled: boolean }>;  // In-place navigation
   
   // Hook message injection

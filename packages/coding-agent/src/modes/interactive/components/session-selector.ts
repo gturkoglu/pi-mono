@@ -1,6 +1,3 @@
-import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { unlink } from "node:fs/promises";
 import * as os from "node:os";
 import {
 	type Component,
@@ -15,11 +12,21 @@ import {
 	visibleWidth,
 } from "@mariozechner/pi-tui";
 import { KeybindingsManager } from "../../../core/keybindings.js";
-import type { SessionInfo, SessionListProgress } from "../../../core/session-manager.js";
+import { type SessionInfo, type SessionListProgress, SessionManager } from "../../../core/session-manager.js";
+import { SessionsDb } from "../../../core/sessions-db.js";
 import { theme } from "../theme/theme.js";
 import { DynamicBorder } from "./dynamic-border.js";
 import { appKey, appKeyHint, keyHint } from "./keybinding-hints.js";
-import { filterAndSortSessions, hasSessionName, type NameFilter, type SortMode } from "./session-selector-search.js";
+import {
+	buildFtsQuery,
+	filterAndSortSessions,
+	hasSessionName,
+	type NameFilter,
+	parseSearchQuery,
+	type SessionSearchTextProvider,
+	type SortMode,
+	shouldUseFtsPrune,
+} from "./session-selector-search.js";
 
 type SessionScope = "current" | "all";
 
@@ -48,6 +55,11 @@ function formatSessionDate(date: Date): string {
 	return `${Math.floor(diffDays / 365)}y`;
 }
 
+function shortSessionId(id: string): string {
+	// Show only prefix for readability; IDs can still be matched by prefix via --session.
+	return id.length > 12 ? `${id.slice(0, 12)}…` : id;
+}
+
 class SessionSelectorHeader implements Component {
 	private scope: SessionScope;
 	private sortMode: SortMode;
@@ -57,7 +69,7 @@ class SessionSelectorHeader implements Component {
 	private loading = false;
 	private loadProgress: { loaded: number; total: number } | null = null;
 	private showPath = false;
-	private confirmingDeletePath: string | null = null;
+	private confirmingDeleteSessionId: string | null = null;
 	private statusMessage: { type: "info" | "error"; message: string } | null = null;
 	private statusTimeout: ReturnType<typeof setTimeout> | null = null;
 	private showRenameHint = false;
@@ -106,8 +118,8 @@ class SessionSelectorHeader implements Component {
 		this.showRenameHint = show;
 	}
 
-	setConfirmingDeletePath(path: string | null): void {
-		this.confirmingDeletePath = path;
+	setConfirmingDeleteSessionId(sessionId: string | null): void {
+		this.confirmingDeleteSessionId = sessionId;
 	}
 
 	private clearStatusTimeout(): void {
@@ -158,7 +170,7 @@ class SessionSelectorHeader implements Component {
 		// Build hint lines - changes based on state (all branches truncate to width)
 		let hintLine1: string;
 		let hintLine2: string;
-		if (this.confirmingDeletePath !== null) {
+		if (this.confirmingDeleteSessionId !== null) {
 			const confirmHint = "Delete session? [Enter] confirm · [Esc/Ctrl+C] cancel";
 			hintLine1 = theme.fg("error", truncateToWidth(confirmHint, width, "…"));
 			hintLine2 = "";
@@ -174,7 +186,7 @@ class SessionSelectorHeader implements Component {
 				keyHint("toggleSessionSort", "sort"),
 				appKeyHint(this.keybindings, "toggleSessionNamedFilter", "named"),
 				keyHint("deleteSession", "delete"),
-				keyHint("toggleSessionPath", `path ${pathState}`),
+				keyHint("toggleSessionPath", `id ${pathState}`),
 			];
 			if (this.showRenameHint) {
 				hint2Parts.push(keyHint("renameSession", "rename"));
@@ -204,24 +216,24 @@ interface FlatSessionNode {
 }
 
 /**
- * Build a tree structure from sessions based on parentSessionPath.
+ * Build a tree structure from sessions based on parentSessionId.
  * Returns root nodes sorted by modified date (descending).
  */
 function buildSessionTree(sessions: SessionInfo[]): SessionTreeNode[] {
-	const byPath = new Map<string, SessionTreeNode>();
+	const byId = new Map<string, SessionTreeNode>();
 
 	for (const session of sessions) {
-		byPath.set(session.path, { session, children: [] });
+		byId.set(session.id, { session, children: [] });
 	}
 
 	const roots: SessionTreeNode[] = [];
 
 	for (const session of sessions) {
-		const node = byPath.get(session.path)!;
-		const parentPath = session.parentSessionPath;
+		const node = byId.get(session.id)!;
+		const parentId = session.parentSessionId;
 
-		if (parentPath && byPath.has(parentPath)) {
-			byPath.get(parentPath)!.children.push(node);
+		if (parentId && byId.has(parentId)) {
+			byId.get(parentId)!.children.push(node);
 		} else {
 			roots.push(node);
 		}
@@ -267,9 +279,9 @@ function flattenSessionTree(roots: SessionTreeNode[]): FlatSessionNode[] {
  * Custom session list component with multi-line items and search
  */
 class SessionList implements Component, Focusable {
-	public getSelectedSessionPath(): string | undefined {
+	public getSelectedSessionId(): string | undefined {
 		const selected = this.filteredSessions[this.selectedIndex];
-		return selected?.session.path;
+		return selected?.session.id;
 	}
 	private allSessions: SessionInfo[] = [];
 	private filteredSessions: FlatSessionNode[] = [];
@@ -280,18 +292,20 @@ class SessionList implements Component, Focusable {
 	private nameFilter: NameFilter = "all";
 	private keybindings: KeybindingsManager;
 	private showPath = false;
-	private confirmingDeletePath: string | null = null;
-	private currentSessionFilePath?: string;
-	public onSelect?: (sessionPath: string) => void;
+	private confirmingDeleteSessionId: string | null = null;
+	private currentSessionId?: string;
+	// Cache full all_messages_text fetched from DB on-demand for search.
+	private fullTextCache = new Map<string, string>();
+	public onSelect?: (sessionId: string) => void;
 	public onCancel?: () => void;
 	public onExit: () => void = () => {};
 	public onToggleScope?: () => void;
 	public onToggleSort?: () => void;
 	public onToggleNameFilter?: () => void;
 	public onTogglePath?: (showPath: boolean) => void;
-	public onDeleteConfirmationChange?: (path: string | null) => void;
-	public onDeleteSession?: (sessionPath: string) => Promise<void>;
-	public onRenameSession?: (sessionPath: string) => void;
+	public onDeleteConfirmationChange?: (sessionId: string | null) => void;
+	public onDeleteSession?: (sessionId: string) => Promise<void>;
+	public onRenameSession?: (sessionId: string) => void;
 	public onError?: (message: string) => void;
 	private maxVisible: number = 10; // Max sessions visible (one line each)
 
@@ -311,7 +325,7 @@ class SessionList implements Component, Focusable {
 		sortMode: SortMode,
 		nameFilter: NameFilter,
 		keybindings: KeybindingsManager,
-		currentSessionFilePath?: string,
+		currentSessionId?: string,
 	) {
 		this.allSessions = sessions;
 		this.filteredSessions = [];
@@ -320,7 +334,7 @@ class SessionList implements Component, Focusable {
 		this.sortMode = sortMode;
 		this.nameFilter = nameFilter;
 		this.keybindings = keybindings;
-		this.currentSessionFilePath = currentSessionFilePath;
+		this.currentSessionId = currentSessionId;
 		this.filterSessions("");
 
 		// Handle Enter in search input - select current item
@@ -328,7 +342,7 @@ class SessionList implements Component, Focusable {
 			if (this.filteredSessions[this.selectedIndex]) {
 				const selected = this.filteredSessions[this.selectedIndex];
 				if (this.onSelect) {
-					this.onSelect(selected.session.path);
+					this.onSelect(selected.session.id);
 				}
 			}
 		};
@@ -347,6 +361,7 @@ class SessionList implements Component, Focusable {
 	setSessions(sessions: SessionInfo[], showCwd: boolean): void {
 		this.allSessions = sessions;
 		this.showCwd = showCwd;
+		this.fullTextCache.clear();
 		this.filterSessions(this.searchInput.getValue());
 	}
 
@@ -361,20 +376,63 @@ class SessionList implements Component, Focusable {
 			this.filteredSessions = flattenSessionTree(roots);
 		} else {
 			// Other modes or with search: flat list
-			const filtered = filterAndSortSessions(nameFiltered, query, this.sortMode, "all");
-			this.filteredSessions = filtered.map((session) => ({
-				session,
-				depth: 0,
-				isLast: true,
-				ancestorContinues: [],
-			}));
+			if (!trimmed) {
+				const filtered = filterAndSortSessions(nameFiltered, query, this.sortMode, "all");
+				this.filteredSessions = filtered.map((session) => ({
+					session,
+					depth: 0,
+					isLast: true,
+					ancestorContinues: [],
+				}));
+			} else {
+				const parsed = parseSearchQuery(query);
+				let candidates = nameFiltered;
+
+				// Try to prune with FTS for long-ish token queries (keeps semantics for short fuzzy searches).
+				if (!parsed.error && shouldUseFtsPrune(parsed)) {
+					const ftsQuery = buildFtsQuery(parsed);
+					if (ftsQuery) {
+						const cwd = !this.showCwd ? this.allSessions[0]?.cwd : undefined;
+						const ids = SessionsDb.get().searchSessionIds(ftsQuery, { cwd, limit: 20000 });
+						if (ids.length > 0) {
+							const idSet = new Set(ids);
+							const pruned = nameFiltered.filter((s) => idSet.has(s.id));
+							if (pruned.length > 0) {
+								candidates = pruned;
+							}
+						}
+					}
+				}
+
+				// Ensure full all_messages_text is available for accurate matching (fuzzy/phrase/regex).
+				const missing = candidates.map((s) => s.id).filter((id) => !this.fullTextCache.has(id));
+				if (missing.length > 0) {
+					const loaded = SessionsDb.get().loadAllMessagesTextByIds(missing);
+					for (const [id, text] of loaded) {
+						this.fullTextCache.set(id, text);
+					}
+				}
+
+				const getText: SessionSearchTextProvider = (session) => {
+					const full = this.fullTextCache.get(session.id);
+					return `${session.id} ${session.name ?? ""} ${full ?? session.allMessagesText} ${session.cwd}`;
+				};
+
+				const filtered = filterAndSortSessions(candidates, query, this.sortMode, "all", getText);
+				this.filteredSessions = filtered.map((session) => ({
+					session,
+					depth: 0,
+					isLast: true,
+					ancestorContinues: [],
+				}));
+			}
 		}
 		this.selectedIndex = Math.min(this.selectedIndex, Math.max(0, this.filteredSessions.length - 1));
 	}
 
-	private setConfirmingDeletePath(path: string | null): void {
-		this.confirmingDeletePath = path;
-		this.onDeleteConfirmationChange?.(path);
+	private setConfirmingDeleteSessionId(sessionId: string | null): void {
+		this.confirmingDeleteSessionId = sessionId;
+		this.onDeleteConfirmationChange?.(sessionId);
 	}
 
 	private startDeleteConfirmationForSelectedSession(): void {
@@ -382,12 +440,12 @@ class SessionList implements Component, Focusable {
 		if (!selected) return;
 
 		// Prevent deleting current session
-		if (this.currentSessionFilePath && selected.session.path === this.currentSessionFilePath) {
+		if (this.currentSessionId && selected.session.id === this.currentSessionId) {
 			this.onError?.("Cannot delete the currently active session");
 			return;
 		}
 
-		this.setConfirmingDeletePath(selected.session.path);
+		this.setConfirmingDeleteSessionId(selected.session.id);
 	}
 
 	invalidate(): void {}
@@ -431,8 +489,8 @@ class SessionList implements Component, Focusable {
 			const node = this.filteredSessions[i]!;
 			const session = node.session;
 			const isSelected = i === this.selectedIndex;
-			const isConfirmingDelete = session.path === this.confirmingDeletePath;
-			const isCurrent = this.currentSessionFilePath === session.path;
+			const isConfirmingDelete = session.id === this.confirmingDeleteSessionId;
+			const isCurrent = this.currentSessionId === session.id;
 
 			// Build tree prefix
 			const prefix = this.buildTreePrefix(node);
@@ -450,7 +508,7 @@ class SessionList implements Component, Focusable {
 				rightPart = `${shortenPath(session.cwd)} ${rightPart}`;
 			}
 			if (this.showPath) {
-				rightPart = `${shortenPath(session.path)} ${rightPart}`;
+				rightPart = `${shortSessionId(session.id)} ${rightPart}`;
 			}
 
 			// Cursor
@@ -514,16 +572,16 @@ class SessionList implements Component, Focusable {
 		const kb = getEditorKeybindings();
 
 		// Handle delete confirmation state first - intercept all keys
-		if (this.confirmingDeletePath !== null) {
+		if (this.confirmingDeleteSessionId !== null) {
 			if (kb.matches(keyData, "selectConfirm")) {
-				const pathToDelete = this.confirmingDeletePath;
-				this.setConfirmingDeletePath(null);
-				void this.onDeleteSession?.(pathToDelete);
+				const sessionIdToDelete = this.confirmingDeleteSessionId;
+				this.setConfirmingDeleteSessionId(null);
+				void this.onDeleteSession?.(sessionIdToDelete);
 				return;
 			}
 			// Allow both Escape and Ctrl+C to cancel (consistent with pi UX)
 			if (kb.matches(keyData, "selectCancel") || matchesKey(keyData, "ctrl+c")) {
-				this.setConfirmingDeletePath(null);
+				this.setConfirmingDeleteSessionId(null);
 				return;
 			}
 			// Ignore all other keys while confirming
@@ -564,7 +622,7 @@ class SessionList implements Component, Focusable {
 		if (matchesKey(keyData, "ctrl+r")) {
 			const selected = this.filteredSessions[this.selectedIndex];
 			if (selected) {
-				this.onRenameSession?.(selected.session.path);
+				this.onRenameSession?.(selected.session.id);
 			}
 			return;
 		}
@@ -602,7 +660,7 @@ class SessionList implements Component, Focusable {
 		else if (kb.matches(keyData, "selectConfirm")) {
 			const selected = this.filteredSessions[this.selectedIndex];
 			if (selected && this.onSelect) {
-				this.onSelect(selected.session.path);
+				this.onSelect(selected.session.id);
 			}
 		}
 		// Escape - cancel
@@ -620,46 +678,6 @@ class SessionList implements Component, Focusable {
 }
 
 type SessionsLoader = (onProgress?: SessionListProgress) => Promise<SessionInfo[]>;
-
-/**
- * Delete a session file, trying the `trash` CLI first, then falling back to unlink
- */
-async function deleteSessionFile(
-	sessionPath: string,
-): Promise<{ ok: boolean; method: "trash" | "unlink"; error?: string }> {
-	// Try `trash` first (if installed)
-	const trashArgs = sessionPath.startsWith("-") ? ["--", sessionPath] : [sessionPath];
-	const trashResult = spawnSync("trash", trashArgs, { encoding: "utf-8" });
-
-	const getTrashErrorHint = (): string | null => {
-		const parts: string[] = [];
-		if (trashResult.error) {
-			parts.push(trashResult.error.message);
-		}
-		const stderr = trashResult.stderr?.trim();
-		if (stderr) {
-			parts.push(stderr.split("\n")[0] ?? stderr);
-		}
-		if (parts.length === 0) return null;
-		return `trash: ${parts.join(" · ").slice(0, 200)}`;
-	};
-
-	// If trash reports success, or the file is gone afterwards, treat it as successful
-	if (trashResult.status === 0 || !existsSync(sessionPath)) {
-		return { ok: true, method: "trash" };
-	}
-
-	// Fallback to permanent deletion
-	try {
-		await unlink(sessionPath);
-		return { ok: true, method: "unlink" };
-	} catch (err) {
-		const unlinkError = err instanceof Error ? err.message : String(err);
-		const trashErrorHint = getTrashErrorHint();
-		const error = trashErrorHint ? `${unlinkError} (${trashErrorHint})` : unlinkError;
-		return { ok: false, method: "unlink", error };
-	}
-}
 
 /**
  * Component that renders a session selector
@@ -692,14 +710,14 @@ export class SessionSelectorComponent extends Container implements Focusable {
 	private allSessionsLoader: SessionsLoader;
 	private onCancel: () => void;
 	private requestRender: () => void;
-	private renameSession?: (sessionPath: string, currentName: string | undefined) => Promise<void>;
+	private renameSession?: (sessionId: string, nextName: string) => Promise<void>;
 	private currentLoading = false;
 	private allLoading = false;
 	private allLoadSeq = 0;
 
 	private mode: "list" | "rename" = "list";
 	private renameInput = new Input();
-	private renameTargetPath: string | null = null;
+	private renameTargetSessionId: string | null = null;
 
 	// Focusable implementation - propagate to sessionList for IME cursor positioning
 	private _focused = false;
@@ -732,16 +750,16 @@ export class SessionSelectorComponent extends Container implements Focusable {
 	constructor(
 		currentSessionsLoader: SessionsLoader,
 		allSessionsLoader: SessionsLoader,
-		onSelect: (sessionPath: string) => void,
+		onSelect: (sessionId: string) => void,
 		onCancel: () => void,
 		onExit: () => void,
 		requestRender: () => void,
 		options?: {
-			renameSession?: (sessionPath: string, currentName: string | undefined) => Promise<void>;
+			renameSession?: (sessionId: string, nextName: string) => Promise<void>;
 			showRenameHint?: boolean;
 			keybindings?: KeybindingsManager;
 		},
-		currentSessionFilePath?: string,
+		currentSessionId?: string,
 	) {
 		super();
 		this.keybindings = options?.keybindings ?? KeybindingsManager.create();
@@ -762,14 +780,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		this.header.setShowRenameHint(options?.showRenameHint ?? this.canRename);
 
 		// Create session list (starts empty, will be populated after load)
-		this.sessionList = new SessionList(
-			[],
-			false,
-			this.sortMode,
-			this.nameFilter,
-			this.keybindings,
-			currentSessionFilePath,
-		);
+		this.sessionList = new SessionList([], false, this.sortMode, this.nameFilter, this.keybindings, currentSessionId);
 
 		this.buildBaseLayout(this.sessionList);
 
@@ -779,9 +790,9 @@ export class SessionSelectorComponent extends Container implements Focusable {
 
 		// Ensure header status timeouts are cleared when leaving the selector
 		const clearStatusMessage = () => this.header.setStatusMessage(null);
-		this.sessionList.onSelect = (sessionPath) => {
+		this.sessionList.onSelect = (sessionId) => {
 			clearStatusMessage();
-			onSelect(sessionPath);
+			onSelect(sessionId);
 		};
 		this.sessionList.onCancel = () => {
 			clearStatusMessage();
@@ -794,14 +805,14 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		this.sessionList.onToggleScope = () => this.toggleScope();
 		this.sessionList.onToggleSort = () => this.toggleSortMode();
 		this.sessionList.onToggleNameFilter = () => this.toggleNameFilter();
-		this.sessionList.onRenameSession = (sessionPath) => {
+		this.sessionList.onRenameSession = (sessionId) => {
 			if (!renameSession) return;
 			if (this.scope === "current" && this.currentLoading) return;
 			if (this.scope === "all" && this.allLoading) return;
 
 			const sessions = this.scope === "all" ? (this.allSessions ?? []) : (this.currentSessions ?? []);
-			const session = sessions.find((s) => s.path === sessionPath);
-			this.enterRenameMode(sessionPath, session?.name);
+			const session = sessions.find((s) => s.id === sessionId);
+			this.enterRenameMode(sessionId, session?.name);
 		};
 
 		// Sync list events to header
@@ -809,8 +820,8 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			this.header.setShowPath(showPath);
 			this.requestRender();
 		};
-		this.sessionList.onDeleteConfirmationChange = (path) => {
-			this.header.setConfirmingDeletePath(path);
+		this.sessionList.onDeleteConfirmationChange = (sessionId) => {
+			this.header.setConfirmingDeleteSessionId(sessionId);
 			this.requestRender();
 		};
 		this.sessionList.onError = (msg) => {
@@ -819,27 +830,26 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		};
 
 		// Handle session deletion
-		this.sessionList.onDeleteSession = async (sessionPath: string) => {
-			const result = await deleteSessionFile(sessionPath);
+		this.sessionList.onDeleteSession = async (sessionId: string) => {
+			try {
+				SessionManager.delete(sessionId);
 
-			if (result.ok) {
 				if (this.currentSessions) {
-					this.currentSessions = this.currentSessions.filter((s) => s.path !== sessionPath);
+					this.currentSessions = this.currentSessions.filter((s) => s.id !== sessionId);
 				}
 				if (this.allSessions) {
-					this.allSessions = this.allSessions.filter((s) => s.path !== sessionPath);
+					this.allSessions = this.allSessions.filter((s) => s.id !== sessionId);
 				}
 
 				const sessions = this.scope === "all" ? (this.allSessions ?? []) : (this.currentSessions ?? []);
 				const showCwd = this.scope === "all";
 				this.sessionList.setSessions(sessions, showCwd);
 
-				const msg = result.method === "trash" ? "Session moved to trash" : "Session deleted";
-				this.header.setStatusMessage({ type: "info", message: msg }, 2000);
+				this.header.setStatusMessage({ type: "info", message: "Session deleted" }, 2000);
 				await this.refreshSessionsAfterMutation();
-			} else {
-				const errorMessage = result.error ?? "Unknown error";
-				this.header.setStatusMessage({ type: "error", message: `Failed to delete: ${errorMessage}` }, 3000);
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				this.header.setStatusMessage({ type: "error", message: `Failed to delete: ${msg}` }, 3000);
 			}
 
 			this.requestRender();
@@ -853,9 +863,9 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		void this.loadScope("current", "initial");
 	}
 
-	private enterRenameMode(sessionPath: string, currentName: string | undefined): void {
+	private enterRenameMode(sessionId: string, currentName: string | undefined): void {
 		this.mode = "rename";
-		this.renameTargetPath = sessionPath;
+		this.renameTargetSessionId = sessionId;
 		this.renameInput.setValue(currentName ?? "");
 		this.renameInput.focused = true;
 
@@ -872,7 +882,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 
 	private exitRenameMode(): void {
 		this.mode = "list";
-		this.renameTargetPath = null;
+		this.renameTargetSessionId = null;
 
 		this.buildBaseLayout(this.sessionList);
 
@@ -882,7 +892,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 	private async confirmRename(value: string): Promise<void> {
 		const next = value.trim();
 		if (!next) return;
-		const target = this.renameTargetPath;
+		const target = this.renameTargetSessionId;
 		if (!target) {
 			this.exitRenameMode();
 			return;

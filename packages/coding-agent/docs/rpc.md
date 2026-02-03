@@ -152,7 +152,7 @@ Response:
     "isCompacting": false,
     "steeringMode": "all",
     "followUpMode": "one-at-a-time",
-    "sessionFile": "/path/to/session.jsonl",
+    "sessionsDbPath": "/path/to/sessions.db",
     "sessionId": "abc123",
     "sessionName": "my-feature-work",
     "autoCompactionEnabled": true,
@@ -482,8 +482,9 @@ Response:
   "command": "get_session_stats",
   "success": true,
   "data": {
-    "sessionFile": "/path/to/session.jsonl",
     "sessionId": "abc123",
+    "storage": "sqlite",
+    "sessionsDbPath": "/path/to/sessions.db",
     "userMessages": 5,
     "assistantMessages": 5,
     "toolCalls": 12,
@@ -524,12 +525,35 @@ Response:
 }
 ```
 
-#### switch_session
+#### export_jsonl
 
-Load a different session file. Can be cancelled by a `session_before_switch` extension event handler.
+Export session to a JSONL file.
 
 ```json
-{"type": "switch_session", "sessionPath": "/path/to/session.jsonl"}
+{"type": "export_jsonl"}
+```
+
+With custom path:
+```json
+{"type": "export_jsonl", "outputPath": "/tmp/session.jsonl"}
+```
+
+Response:
+```json
+{
+  "type": "response",
+  "command": "export_jsonl",
+  "success": true,
+  "data": {"path": "/tmp/session.jsonl"}
+}
+```
+
+#### switch_session
+
+Load a different session. Can be cancelled by a `session_before_switch` extension event handler.
+
+```json
+{"type": "switch_session", "sessionId": "abc123"}
 ```
 
 Response:

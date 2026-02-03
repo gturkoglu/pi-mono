@@ -39,6 +39,7 @@
 		"prepublishOnly": "npm run clean && npm run build"
 	},
 	"dependencies": {
+		"better-sqlite3": "^12.6.2",
 		"@mariozechner/jiti": "^2.6.2",
 		"@mariozechner/pi-agent-core": "^0.51.2",
 		"@mariozechner/pi-ai": "^0.51.2",
@@ -59,6 +60,7 @@
 		"@mariozechner/clipboard": "^0.3.2"
 	},
 	"devDependencies": {
+		"@types/better-sqlite3": "^7.6.13",
 		"@types/diff": "^7.0.2",
 		"@types/ms": "^2.1.0",
 		"@types/node": "^24.3.0",

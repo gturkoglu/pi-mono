@@ -13,6 +13,7 @@
 
 import * as crypto from "node:crypto";
 import * as readline from "readline";
+import { getSessionsDbPath } from "../../config.js";
 import type { AgentSession } from "../../core/agent-session.js";
 import type {
 	ExtensionUIContext,
@@ -286,8 +287,8 @@ export async function runRpcMode(session: AgentSession): Promise<never> {
 				});
 				return { cancelled: result.cancelled };
 			},
-			switchSession: async (sessionPath) => {
-				const success = await session.switchSession(sessionPath);
+			switchSession: async (sessionId) => {
+				const success = await session.switchSession(sessionId);
 				return { cancelled: !success };
 			},
 		},
@@ -360,7 +361,7 @@ export async function runRpcMode(session: AgentSession): Promise<never> {
 					isCompacting: session.isCompacting,
 					steeringMode: session.steeringMode,
 					followUpMode: session.followUpMode,
-					sessionFile: session.sessionFile,
+					sessionsDbPath: session.sessionManager.isPersisted() ? getSessionsDbPath() : undefined,
 					sessionId: session.sessionId,
 					sessionName: session.sessionName,
 					autoCompactionEnabled: session.autoCompactionEnabled,
@@ -484,8 +485,13 @@ export async function runRpcMode(session: AgentSession): Promise<never> {
 				return success(id, "export_html", { path });
 			}
 
+			case "export_jsonl": {
+				const path = session.exportToJsonl(command.outputPath);
+				return success(id, "export_jsonl", { path });
+			}
+
 			case "switch_session": {
-				const cancelled = !(await session.switchSession(command.sessionPath));
+				const cancelled = !(await session.switchSession(command.sessionId));
 				return success(id, "switch_session", { cancelled });
 			}
 

@@ -287,7 +287,7 @@ Fired on initial session load.
 
 ```typescript
 pi.on("session_start", async (_event, ctx) => {
-  ctx.ui.notify(`Session: ${ctx.sessionManager.getSessionFile() ?? "ephemeral"}`, "info");
+  ctx.ui.notify(`Session: ${ctx.sessionManager.getSessionId()}`, "info");
 });
 ```
 
@@ -298,7 +298,7 @@ Fired when starting a new session (`/new`) or switching sessions (`/resume`).
 ```typescript
 pi.on("session_before_switch", async (event, ctx) => {
   // event.reason - "new" or "resume"
-  // event.targetSessionFile - session we're switching to (only for "resume")
+  // event.targetSessionId - session we're switching to (only for "resume")
 
   if (event.reason === "new") {
     const ok = await ctx.ui.confirm("Clear?", "Delete all messages?");
@@ -308,7 +308,7 @@ pi.on("session_before_switch", async (event, ctx) => {
 
 pi.on("session_switch", async (event, ctx) => {
   // event.reason - "new" or "resume"
-  // event.previousSessionFile - session we came from
+  // event.previousSessionId - session we came from
 });
 ```
 
@@ -325,7 +325,7 @@ pi.on("session_before_fork", async (event, ctx) => {
 });
 
 pi.on("session_fork", async (event, ctx) => {
-  // event.previousSessionFile - previous session file
+  // event.previousSessionId - previous session ID
 });
 ```
 
@@ -721,7 +721,7 @@ Create a new session:
 
 ```typescript
 const result = await ctx.newSession({
-  parentSession: ctx.sessionManager.getSessionFile(),
+  parentSession: ctx.sessionManager.getSessionId(),
   setup: async (sm) => {
     sm.appendMessage({
       role: "user",
@@ -738,7 +738,7 @@ if (result.cancelled) {
 
 ### ctx.fork(entryId)
 
-Fork from a specific entry, creating a new session file:
+Fork from a specific entry, creating a new session:
 
 ```typescript
 const result = await ctx.fork("entry-id-123");

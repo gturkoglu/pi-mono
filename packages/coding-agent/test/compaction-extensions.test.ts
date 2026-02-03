@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { Agent } from "@mariozechner/pi-agent-core";
 import { getModel } from "@mariozechner/pi-ai";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ENV_AGENT_DIR } from "../src/config.js";
 import { AgentSession } from "../src/core/agent-session.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import {
@@ -19,6 +20,7 @@ import {
 } from "../src/core/extensions/index.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { SessionManager } from "../src/core/session-manager.js";
+import { SessionsDb } from "../src/core/sessions-db.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { codingTools } from "../src/core/tools/index.js";
 import { createTestResourceLoader } from "./utilities.js";
@@ -33,6 +35,8 @@ describe.skipIf(!API_KEY)("Compaction extensions", () => {
 	beforeEach(() => {
 		tempDir = join(tmpdir(), `pi-compaction-extensions-test-${Date.now()}`);
 		mkdirSync(tempDir, { recursive: true });
+		process.env[ENV_AGENT_DIR] = tempDir;
+		SessionsDb.closeAll();
 		capturedEvents = [];
 	});
 
@@ -40,6 +44,8 @@ describe.skipIf(!API_KEY)("Compaction extensions", () => {
 		if (session) {
 			session.dispose();
 		}
+		SessionsDb.closeAll();
+		delete process.env[ENV_AGENT_DIR];
 		if (tempDir && existsSync(tempDir)) {
 			rmSync(tempDir, { recursive: true });
 		}

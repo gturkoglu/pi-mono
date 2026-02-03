@@ -29,15 +29,16 @@ async function flushPromises(): Promise<void> {
 
 function makeSession(overrides: Partial<SessionInfo> & { id: string }): SessionInfo {
 	return {
-		path: overrides.path ?? `/tmp/${overrides.id}.jsonl`,
 		id: overrides.id,
 		cwd: overrides.cwd ?? "",
 		name: overrides.name,
+		parentSessionId: overrides.parentSessionId,
 		created: overrides.created ?? new Date(0),
 		modified: overrides.modified ?? new Date(0),
 		messageCount: overrides.messageCount ?? 1,
 		firstMessage: overrides.firstMessage ?? "hello",
 		allMessagesText: overrides.allMessagesText ?? "hello",
+		legacyPath: overrides.legacyPath,
 	};
 }
 
@@ -72,7 +73,7 @@ describe("session selector path/delete interactions", () => {
 
 		const list = selector.getSessionList();
 		const confirmationChanges: Array<string | null> = [];
-		list.onDeleteConfirmationChange = (path) => confirmationChanges.push(path);
+		list.onDeleteConfirmationChange = (sessionId) => confirmationChanges.push(sessionId);
 
 		list.handleInput("a");
 		list.handleInput(CTRL_BACKSPACE);
@@ -96,12 +97,12 @@ describe("session selector path/delete interactions", () => {
 
 		const list = selector.getSessionList();
 		const confirmationChanges: Array<string | null> = [];
-		list.onDeleteConfirmationChange = (path) => confirmationChanges.push(path);
+		list.onDeleteConfirmationChange = (sessionId) => confirmationChanges.push(sessionId);
 
 		list.handleInput("a");
 		list.handleInput(CTRL_D);
 
-		expect(confirmationChanges).toEqual([sessions[0]!.path]);
+		expect(confirmationChanges).toEqual([sessions[0]!.id]);
 	});
 
 	it("enters confirmation mode on Ctrl+Backspace when search query is empty", async () => {
@@ -120,19 +121,19 @@ describe("session selector path/delete interactions", () => {
 
 		const list = selector.getSessionList();
 		const confirmationChanges: Array<string | null> = [];
-		list.onDeleteConfirmationChange = (path) => confirmationChanges.push(path);
+		list.onDeleteConfirmationChange = (sessionId) => confirmationChanges.push(sessionId);
 
 		let deletedPath: string | null = null;
-		list.onDeleteSession = async (sessionPath) => {
-			deletedPath = sessionPath;
+		list.onDeleteSession = async (sessionId) => {
+			deletedPath = sessionId;
 		};
 
 		list.handleInput(CTRL_BACKSPACE);
-		expect(confirmationChanges).toEqual([sessions[0]!.path]);
+		expect(confirmationChanges).toEqual([sessions[0]!.id]);
 
 		list.handleInput("\r");
-		expect(confirmationChanges).toEqual([sessions[0]!.path, null]);
-		expect(deletedPath).toBe(sessions[0]!.path);
+		expect(confirmationChanges).toEqual([sessions[0]!.id, null]);
+		expect(deletedPath).toBe(sessions[0]!.id);
 	});
 
 	it("does not switch scope back to All when All load resolves after toggling back to Current", async () => {

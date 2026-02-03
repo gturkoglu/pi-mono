@@ -1062,8 +1062,8 @@ export class InteractiveMode {
 
 					return { cancelled: false };
 				},
-				switchSession: async (sessionPath) => {
-					await this.handleResumeSession(sessionPath);
+				switchSession: async (sessionId) => {
+					await this.handleResumeSession(sessionId);
 					return { cancelled: false };
 				},
 			},
@@ -3497,12 +3497,11 @@ export class InteractiveMode {
 	private showSessionSelector(): void {
 		this.showSelector((done) => {
 			const selector = new SessionSelectorComponent(
-				(onProgress) =>
-					SessionManager.list(this.sessionManager.getCwd(), this.sessionManager.getSessionDir(), onProgress),
+				(onProgress) => SessionManager.list(this.sessionManager.getCwd(), onProgress),
 				SessionManager.listAll,
-				async (sessionPath) => {
+				async (sessionId) => {
 					done();
-					await this.handleResumeSession(sessionPath);
+					await this.handleResumeSession(sessionId);
 				},
 				() => {
 					done();
@@ -3513,23 +3512,22 @@ export class InteractiveMode {
 				},
 				() => this.ui.requestRender(),
 				{
-					renameSession: async (sessionFilePath: string, nextName: string | undefined) => {
+					renameSession: async (sessionId: string, nextName: string) => {
 						const next = (nextName ?? "").trim();
 						if (!next) return;
-						const mgr = SessionManager.open(sessionFilePath);
-						mgr.appendSessionInfo(next);
+						SessionManager.appendSessionInfoToSession(sessionId, next);
 					},
 					showRenameHint: true,
 					keybindings: this.keybindings,
 				},
 
-				this.sessionManager.getSessionFile(),
+				this.sessionManager.getSessionId(),
 			);
 			return { component: selector, focus: selector };
 		});
 	}
 
-	private async handleResumeSession(sessionPath: string): Promise<void> {
+	private async handleResumeSession(sessionId: string): Promise<void> {
 		// Stop loading animation
 		if (this.loadingAnimation) {
 			this.loadingAnimation.stop();
@@ -3545,7 +3543,7 @@ export class InteractiveMode {
 		this.pendingTools.clear();
 
 		// Switch session via AgentSession (emits extension session events)
-		await this.session.switchSession(sessionPath);
+		await this.session.switchSession(sessionId);
 
 		// Clear and re-render the chat
 		this.chatContainer.clear();
@@ -3892,7 +3890,10 @@ export class InteractiveMode {
 		if (sessionName) {
 			info += `${theme.fg("dim", "Name:")} ${sessionName}\n`;
 		}
-		info += `${theme.fg("dim", "File:")} ${stats.sessionFile ?? "In-memory"}\n`;
+		info += `${theme.fg("dim", "Storage:")} ${stats.storage === "sqlite" ? "SQLite" : "In-memory"}\n`;
+		if (stats.sessionsDbPath) {
+			info += `${theme.fg("dim", "DB:")} ${stats.sessionsDbPath}\n`;
+		}
 		info += `${theme.fg("dim", "ID:")} ${stats.sessionId}\n\n`;
 		info += `${theme.bold("Messages")}\n`;
 		info += `${theme.fg("dim", "User:")} ${stats.userMessages}\n`;

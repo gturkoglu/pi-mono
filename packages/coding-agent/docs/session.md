@@ -1,20 +1,44 @@
-# Session File Format
+# Session Storage & Format
 
-Sessions are stored as JSONL (JSON Lines) files. Each line is a JSON object with a `type` field. Session entries form a tree structure via `id`/`parentId` fields, enabling in-place branching without creating new files.
+Sessions are stored in a single SQLite database (`sessions.db`). Each session contains a header and a sequence of JSON-serialized entries. The entry schema is the same as the legacy JSONL (JSON Lines) format.
 
-## File Location
+Entries form a tree structure via `id`/`parentId` fields, enabling in-place branching without creating separate session files.
+
+Pi still supports JSONL as an import/export format for interoperability and migrating older installs.
+
+## Session Search (Resume UI)
+
+The `/resume` UI supports fuzzy search, quoted phrase search, and regex search.
+
+For performance, sessions maintain a small cached text snippet (used for list rendering), and a separate SQLite full-text search index (FTS5) is used to speed up searching across large numbers of sessions.
+
+All session content is still preserved in the session entries; the FTS index is only an accelerator.
+
+## Database Location
 
 ```
-~/.pi/agent/sessions/--<path>--/<timestamp>_<uuid>.jsonl
+~/.pi/agent/sessions.db
 ```
 
-Where `<path>` is the working directory with `/` replaced by `-`.
+Legacy JSONL sessions (older versions of pi) may still exist under `~/.pi/agent/sessions/`.
+
+To import them into `sessions.db` (without deleting or modifying the `.jsonl` files), run:
+
+```bash
+pi --migrate-jsonl-sessions
+```
+
+You can also import a single legacy session by passing a `.jsonl` path to `--session`:
+
+```bash
+pi --session ~/.pi/agent/sessions/.../session.jsonl
+```
 
 ## Deleting Sessions
 
-Sessions can be removed by deleting their `.jsonl` files under `~/.pi/agent/sessions/`.
+Sessions can be removed interactively from `/resume` (select a session and press `Ctrl+D`, then confirm).
 
-Pi also supports deleting sessions interactively from `/resume` (select a session and press `Ctrl+D`, then confirm). When available, pi uses the `trash` CLI to avoid permanent deletion.
+Deletion is a soft-delete in `sessions.db` (the row is hidden from normal listings). Legacy JSONL files (if any) are not deleted automatically.
 
 ## Session Version
 
@@ -194,7 +218,7 @@ First line of the file. Metadata only, not part of the tree (no `id`/`parentId`)
 For sessions with a parent (created via `/fork` or `newSession({ parentSession })`):
 
 ```json
-{"type":"session","version":3,"id":"uuid","timestamp":"2024-12-03T14:00:00.000Z","cwd":"/path/to/project","parentSession":"/path/to/original/session.jsonl"}
+{"type":"session","version":3,"id":"uuid","timestamp":"2024-12-03T14:00:00.000Z","cwd":"/path/to/project","parentSession":"<parent-session-id>"}
 ```
 
 ### SessionMessageEntry
@@ -316,7 +340,7 @@ Entries form a tree:
    - Then messages after compaction
 4. Converts `BranchSummaryEntry` and `CustomMessageEntry` to appropriate message formats
 
-## Parsing Example
+## Parsing Example (Legacy JSONL)
 
 ```typescript
 import { readFileSync } from "fs";
@@ -406,7 +430,5 @@ Key methods for working with sessions programmatically.
 - `getHeader()` - Session header metadata
 - `getSessionName()` - Get display name from latest session_info entry
 - `getCwd()` - Working directory
-- `getSessionDir()` - Session storage directory
 - `getSessionId()` - Session UUID
-- `getSessionFile()` - Session file path (undefined for in-memory)
-- `isPersisted()` - Whether session is saved to disk
+- `isPersisted()` - Whether session is saved to SQLite (sessions.db)

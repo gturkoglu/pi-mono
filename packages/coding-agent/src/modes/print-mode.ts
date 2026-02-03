@@ -59,8 +59,8 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 				});
 				return { cancelled: result.cancelled };
 			},
-			switchSession: async (sessionPath) => {
-				const success = await session.switchSession(sessionPath);
+			switchSession: async (sessionId) => {
+				const success = await session.switchSession(sessionId);
 				return { cancelled: !success };
 			},
 		},

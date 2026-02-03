@@ -16,7 +16,7 @@ import { selectSession } from "./cli/session-picker.js";
 import { getAgentDir, getModelsPath, VERSION } from "./config.js";
 import { AuthStorage } from "./core/auth-storage.js";
 import { DEFAULT_THINKING_LEVEL } from "./core/defaults.js";
-import { exportFromFile } from "./core/export-html/index.js";
+import { exportFromFile, exportFromSessionId } from "./core/export-html/index.js";
 import type { LoadExtensionsResult } from "./core/extensions/index.js";
 import { KeybindingsManager } from "./core/keybindings.js";
 import { ModelRegistry } from "./core/model-registry.js";
@@ -28,7 +28,7 @@ import { SessionManager } from "./core/session-manager.js";
 import { type PackageSource, SettingsManager } from "./core/settings-manager.js";
 import { printTimings, time } from "./core/timings.js";
 import { allTools } from "./core/tools/index.js";
-import { runMigrations, showDeprecationWarnings } from "./migrations.js";
+import { migrateJsonlSessionsToSqlite, runMigrations, showDeprecationWarnings } from "./migrations.js";
 import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.js";
 import { initTheme, stopThemeWatcher } from "./modes/interactive/theme/theme.js";
 
@@ -260,39 +260,36 @@ async function prepareInitialMessage(
 
 /** Result from resolving a session argument */
 type ResolvedSession =
-	| { type: "path"; path: string } // Direct file path
-	| { type: "local"; path: string } // Found in current project
-	| { type: "global"; path: string; cwd: string } // Found in different project
+	| { type: "jsonl"; path: string } // Legacy JSONL file path (import)
+	| { type: "local"; sessionId: string } // Found in current project
+	| { type: "global"; sessionId: string; cwd: string } // Found in different project
 	| { type: "not_found"; arg: string }; // Not found anywhere
 
 /**
  * Resolve a session argument to a file path.
  * If it looks like a path, use as-is. Otherwise try to match as session ID prefix.
  */
-async function resolveSessionPath(sessionArg: string, cwd: string, sessionDir?: string): Promise<ResolvedSession> {
-	// If it looks like a file path, use as-is
+async function resolveSessionPath(sessionArg: string, cwd: string): Promise<ResolvedSession> {
+	// If it looks like a file path, treat as legacy JSONL import
 	if (sessionArg.includes("/") || sessionArg.includes("\\") || sessionArg.endsWith(".jsonl")) {
-		return { type: "path", path: sessionArg };
+		return { type: "jsonl", path: sessionArg };
 	}
 
 	// Try to match as session ID in current project first
-	const localSessions = await SessionManager.list(cwd, sessionDir);
+	const localSessions = await SessionManager.list(cwd);
 	const localMatches = localSessions.filter((s) => s.id.startsWith(sessionArg));
-
 	if (localMatches.length >= 1) {
-		return { type: "local", path: localMatches[0].path };
+		return { type: "local", sessionId: localMatches[0]!.id };
 	}
 
 	// Try global search across all projects
 	const allSessions = await SessionManager.listAll();
 	const globalMatches = allSessions.filter((s) => s.id.startsWith(sessionArg));
-
 	if (globalMatches.length >= 1) {
-		const match = globalMatches[0];
-		return { type: "global", path: match.path, cwd: match.cwd };
+		const match = globalMatches[0]!;
+		return { type: "global", sessionId: match.id, cwd: match.cwd };
 	}
 
-	// Not found anywhere
 	return { type: "not_found", arg: sessionArg };
 }
 
@@ -315,13 +312,15 @@ async function createSessionManager(parsed: Args, cwd: string): Promise<SessionM
 		return SessionManager.inMemory();
 	}
 	if (parsed.session) {
-		const resolved = await resolveSessionPath(parsed.session, cwd, parsed.sessionDir);
+		const resolved = await resolveSessionPath(parsed.session, cwd);
 
 		switch (resolved.type) {
-			case "path":
+			case "jsonl": {
+				const importedId = SessionManager.importFromJsonl(resolved.path);
+				return SessionManager.open(importedId, cwd);
+			}
 			case "local":
-				return SessionManager.open(resolved.path, parsed.sessionDir);
-
+				return SessionManager.open(resolved.sessionId, cwd);
 			case "global": {
 				// Session found in different project - ask user if they want to fork
 				console.log(chalk.yellow(`Session found in different project: ${resolved.cwd}`));
@@ -330,22 +329,17 @@ async function createSessionManager(parsed: Args, cwd: string): Promise<SessionM
 					console.log(chalk.dim("Aborted."));
 					process.exit(0);
 				}
-				return SessionManager.forkFrom(resolved.path, cwd, parsed.sessionDir);
+				return SessionManager.forkFrom(resolved.sessionId, cwd);
 			}
-
 			case "not_found":
 				console.error(chalk.red(`No session found matching '${resolved.arg}'`));
 				process.exit(1);
 		}
 	}
 	if (parsed.continue) {
-		return SessionManager.continueRecent(cwd, parsed.sessionDir);
+		return SessionManager.continueRecent(cwd);
 	}
 	// --resume is handled separately (needs picker UI)
-	// If --session-dir provided without --continue/--resume, create new session there
-	if (parsed.sessionDir) {
-		return SessionManager.create(cwd, parsed.sessionDir);
-	}
 	// Default case (new session) returns undefined, SDK will create one
 	return undefined;
 }
@@ -457,11 +451,34 @@ export async function main(args: string[]) {
 		return;
 	}
 
+	// First pass parse: used for early exits and to gather --extension paths
+	const firstPass = parseArgs(args);
+
+	// --version / --help should not trigger any migrations or filesystem changes
+	if (firstPass.version) {
+		console.log(VERSION);
+		return;
+	}
+	if (firstPass.help) {
+		printHelp();
+		return;
+	}
+
+	// Manual legacy migration (non-destructive): import JSONL sessions into sessions.db.
+	// This does NOT delete or modify the original .jsonl files.
+	if (firstPass.migrateJsonlSessions) {
+		const { imported, skipped, failed } = migrateJsonlSessionsToSqlite();
+		console.log(
+			chalk.green(
+				`Migration complete. Imported ${imported} session(s), skipped ${skipped} unchanged file(s), failed ${failed}.`,
+			),
+		);
+		console.log(chalk.dim("Your legacy .jsonl files were not modified or deleted."));
+		return;
+	}
+
 	// Run migrations (pass cwd for project-local migrations)
 	const { migratedAuthProviders: migratedProviders, deprecationWarnings } = runMigrations(process.cwd());
-
-	// First pass: parse args to get --extension paths
-	const firstPass = parseArgs(args);
 
 	// Early load extensions to discover their CLI flags
 	const cwd = process.cwd();
@@ -545,7 +562,41 @@ export async function main(args: string[]) {
 	if (parsed.export) {
 		try {
 			const outputPath = parsed.messages.length > 0 ? parsed.messages[0] : undefined;
-			const result = await exportFromFile(parsed.export, outputPath);
+			// Allow exporting either legacy JSONL files or sessions in the SQLite store by ID/prefix.
+			const resolved = await resolveSessionPath(parsed.export, cwd);
+			const result =
+				resolved.type === "jsonl"
+					? await exportFromFile(resolved.path, outputPath)
+					: resolved.type === "local" || resolved.type === "global"
+						? await exportFromSessionId(resolved.sessionId, outputPath)
+						: (() => {
+								throw new Error(`No session found matching '${resolved.arg}'`);
+							})();
+			console.log(`Exported to: ${result}`);
+			return;
+		} catch (error: unknown) {
+			const message = error instanceof Error ? error.message : "Failed to export session";
+			console.error(chalk.red(`Error: ${message}`));
+			process.exit(1);
+		}
+	}
+
+	if (parsed.exportJsonl) {
+		try {
+			const outputPath = parsed.messages.length > 0 ? parsed.messages[0] : undefined;
+			// Allow exporting either legacy JSONL files (normalized via import/export) or sessions in SQLite by ID/prefix.
+			const resolved = await resolveSessionPath(parsed.exportJsonl, cwd);
+			const result =
+				resolved.type === "jsonl"
+					? (() => {
+							const importedId = SessionManager.importFromJsonl(resolved.path);
+							return SessionManager.exportToJsonl(importedId, outputPath);
+						})()
+					: resolved.type === "local" || resolved.type === "global"
+						? SessionManager.exportToJsonl(resolved.sessionId, outputPath)
+						: (() => {
+								throw new Error(`No session found matching '${resolved.arg}'`);
+							})();
 			console.log(`Exported to: ${result}`);
 			return;
 		} catch (error: unknown) {
@@ -584,16 +635,16 @@ export async function main(args: string[]) {
 		// Initialize keybindings so session picker respects user config
 		KeybindingsManager.create();
 
-		const selectedPath = await selectSession(
-			(onProgress) => SessionManager.list(cwd, parsed.sessionDir, onProgress),
+		const selectedId = await selectSession(
+			(onProgress) => SessionManager.list(cwd, onProgress),
 			SessionManager.listAll,
 		);
-		if (!selectedPath) {
+		if (!selectedId) {
 			console.log(chalk.dim("No session selected"));
 			stopThemeWatcher();
 			process.exit(0);
 		}
-		sessionManager = SessionManager.open(selectedPath);
+		sessionManager = SessionManager.open(selectedId, cwd);
 	}
 
 	const sessionOptions = buildSessionOptions(parsed, scopedModels, sessionManager, modelRegistry, settingsManager);

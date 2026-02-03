@@ -3,9 +3,11 @@
  */
 
 import chalk from "chalk";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
-import { CONFIG_DIR_NAME, getAgentDir, getBinDir } from "./config.js";
+import { CONFIG_DIR_NAME, getAgentDir, getBinDir, getSessionsDir } from "./config.js";
+import { SessionManager } from "./core/session-manager.js";
+import { SessionsDb } from "./core/sessions-db.js";
 
 const MIGRATION_GUIDE_URL =
 	"https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/CHANGELOG.md#extensions-migration";
@@ -126,6 +128,72 @@ export function migrateSessionsFromAgentRoot(): void {
 			// Skip files that can't be migrated
 		}
 	}
+}
+
+/**
+ * Import legacy JSONL sessions from ~/.pi/agent/sessions/**.jsonl into the global SQLite DB.
+ *
+ * Non-destructive and safe to run multiple times:
+ * - We track imported files by (path, mtime, size) and skip unchanged files.
+ * - Re-imports overwrite the same session ID in DB (header.id), keeping DB consistent.
+ */
+export function migrateJsonlSessionsToSqlite(): { imported: number; skipped: number; failed: number } {
+	const sessionsDir = getSessionsDir();
+	if (!existsSync(sessionsDir)) {
+		return { imported: 0, skipped: 0, failed: 0 };
+	}
+
+	const db = SessionsDb.get();
+
+	// Collect all jsonl files under sessionsDir (recursive, to be robust against unexpected nesting)
+	const jsonlFiles: string[] = [];
+	const collect = (dir: string) => {
+		let entries: import("fs").Dirent[];
+		try {
+			entries = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const e of entries) {
+			const p = join(dir, e.name);
+			if (e.isDirectory()) {
+				collect(p);
+				continue;
+			}
+			if (e.isFile() && e.name.endsWith(".jsonl")) {
+				jsonlFiles.push(p);
+			}
+		}
+	};
+	collect(sessionsDir);
+
+	let imported = 0;
+	let skipped = 0;
+	let failed = 0;
+
+	for (const file of jsonlFiles) {
+		try {
+			const stats = statSync(file);
+			const mtimeMs = stats.mtimeMs;
+			const size = stats.size;
+			if (db.isJsonlAlreadyImported(file, mtimeMs, size)) {
+				skipped++;
+				continue;
+			}
+
+			const sessionId = SessionManager.importFromJsonl(file);
+			db.markJsonlImported(file, sessionId, mtimeMs, size);
+			imported++;
+		} catch {
+			failed++;
+		}
+	}
+
+	if (imported > 0) {
+		console.log(chalk.green(`Imported ${imported} legacy JSONL sessions into sessions.db`));
+	}
+
+	return { imported, skipped, failed };
 }
 
 /**

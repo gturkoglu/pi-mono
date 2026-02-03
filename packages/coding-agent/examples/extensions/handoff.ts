@@ -72,7 +72,7 @@ export default function (pi: ExtensionAPI) {
 			// Convert to LLM format and serialize
 			const llmMessages = convertToLlm(messages);
 			const conversationText = serializeConversation(llmMessages);
-			const currentSessionFile = ctx.sessionManager.getSessionFile();
+			const currentSessionId = ctx.sessionManager.getSessionId();
 
 			// Generate the handoff prompt with loader UI
 			const result = await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
@@ -134,7 +134,7 @@ export default function (pi: ExtensionAPI) {
 
 			// Create new session with parent tracking
 			const newSessionResult = await ctx.newSession({
-				parentSession: currentSessionFile,
+				parentSession: currentSessionId,
 			});
 
 			if (newSessionResult.cancelled) {

@@ -3,8 +3,8 @@ import { existsSync, readFileSync, writeFileSync } from "fs";
 import { basename, join } from "path";
 import { APP_NAME, getExportTemplateDir } from "../../config.js";
 import { getResolvedThemeColors, getThemeExportColors } from "../../modes/interactive/theme/theme.js";
-import type { SessionEntry } from "../session-manager.js";
-import { SessionManager } from "../session-manager.js";
+import type { FileEntry, SessionEntry, SessionHeader } from "../session-manager.js";
+import { loadEntriesFromFile, migrateSessionEntries, SessionManager } from "../session-manager.js";
 
 /**
  * Interface for rendering custom tools to HTML.
@@ -228,15 +228,11 @@ export async function exportSessionToHtml(
 ): Promise<string> {
 	const opts: ExportOptions = typeof options === "string" ? { outputPath: options } : options || {};
 
-	const sessionFile = sm.getSessionFile();
-	if (!sessionFile) {
-		throw new Error("Cannot export in-memory session to HTML");
-	}
-	if (!existsSync(sessionFile)) {
+	const entries = sm.getEntries();
+	const hasAssistant = entries.some((e) => e.type === "message" && e.message.role === "assistant");
+	if (!hasAssistant) {
 		throw new Error("Nothing to export yet - start a conversation first");
 	}
-
-	const entries = sm.getEntries();
 
 	// Pre-render custom tools if a tool renderer is provided
 	let renderedTools: Record<string, RenderedToolHtml> | undefined;
@@ -261,8 +257,8 @@ export async function exportSessionToHtml(
 
 	let outputPath = opts.outputPath;
 	if (!outputPath) {
-		const sessionBasename = basename(sessionFile, ".jsonl");
-		outputPath = `${APP_NAME}-session-${sessionBasename}.html`;
+		const idPrefix = sm.getSessionId().slice(0, 8);
+		outputPath = `${APP_NAME}-session-${idPrefix}.html`;
 	}
 
 	writeFileSync(outputPath, html, "utf8");
@@ -280,12 +276,23 @@ export async function exportFromFile(inputPath: string, options?: ExportOptions 
 		throw new Error(`File not found: ${inputPath}`);
 	}
 
-	const sm = SessionManager.open(inputPath);
+	const fileEntries: FileEntry[] = loadEntriesFromFile(inputPath);
+	if (fileEntries.length === 0) {
+		throw new Error(`Invalid or empty session file: ${inputPath}`);
+	}
+	// Bring JSONL up to date before exporting
+	migrateSessionEntries(fileEntries);
+	const header = fileEntries.find((e) => e.type === "session") as SessionHeader | undefined;
+	if (!header) {
+		throw new Error(`Invalid session file (missing header): ${inputPath}`);
+	}
+	const entries: SessionEntry[] = fileEntries.filter((e): e is SessionEntry => e.type !== "session");
+	const leafId = entries.length > 0 ? entries[entries.length - 1]!.id : null;
 
 	const sessionData: SessionData = {
-		header: sm.getHeader(),
-		entries: sm.getEntries(),
-		leafId: sm.getLeafId(),
+		header,
+		entries,
+		leafId,
 		systemPrompt: undefined,
 		tools: undefined,
 	};
@@ -300,4 +307,10 @@ export async function exportFromFile(inputPath: string, options?: ExportOptions 
 
 	writeFileSync(outputPath, html, "utf8");
 	return outputPath;
+}
+
+/** Export a session from the SQLite store (by session ID) to HTML. */
+export async function exportFromSessionId(sessionId: string, options?: ExportOptions | string): Promise<string> {
+	const sm = SessionManager.open(sessionId, process.cwd());
+	return exportSessionToHtml(sm, undefined, options);
 }

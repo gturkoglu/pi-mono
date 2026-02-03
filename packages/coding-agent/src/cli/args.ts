@@ -18,6 +18,8 @@ export interface Args {
 	thinking?: ThinkingLevel;
 	continue?: boolean;
 	resume?: boolean;
+	/** Import all legacy JSONL sessions from ~/.pi/agent/sessions/** into sessions.db (non-destructive). */
+	migrateJsonlSessions?: boolean;
 	help?: boolean;
 	version?: boolean;
 	mode?: Mode;
@@ -31,6 +33,7 @@ export interface Args {
 	noExtensions?: boolean;
 	print?: boolean;
 	export?: string;
+	exportJsonl?: string;
 	noSkills?: boolean;
 	skills?: string[];
 	promptTemplates?: string[];
@@ -74,6 +77,8 @@ export function parseArgs(args: string[], extensionFlags?: Map<string, { type: "
 			result.continue = true;
 		} else if (arg === "--resume" || arg === "-r") {
 			result.resume = true;
+		} else if (arg === "--migrate-jsonl-sessions") {
+			result.migrateJsonlSessions = true;
 		} else if (arg === "--provider" && i + 1 < args.length) {
 			result.provider = args[++i];
 		} else if (arg === "--model" && i + 1 < args.length) {
@@ -122,6 +127,8 @@ export function parseArgs(args: string[], extensionFlags?: Map<string, { type: "
 			result.print = true;
 		} else if (arg === "--export" && i + 1 < args.length) {
 			result.export = args[++i];
+		} else if (arg === "--export-jsonl" && i + 1 < args.length) {
+			result.exportJsonl = args[++i];
 		} else if ((arg === "--extension" || arg === "-e") && i + 1 < args.length) {
 			result.extensions = result.extensions ?? [];
 			result.extensions.push(args[++i]);
@@ -196,8 +203,9 @@ ${chalk.bold("Options:")}
   --print, -p                    Non-interactive mode: process prompt and exit
   --continue, -c                 Continue previous session
   --resume, -r                   Select a session to resume
-  --session <path>               Use specific session file
-  --session-dir <dir>            Directory for session storage and lookup
+  --migrate-jsonl-sessions        Import legacy JSONL sessions from ~/${CONFIG_DIR_NAME}/agent/sessions/ into sessions.db (does not delete files)
+  --session <id|prefix|jsonl>     Use a specific session (SQLite ID/prefix) or import a legacy .jsonl file
+  --session-dir <dir>            (deprecated) Ignored - sessions are stored in sessions.db
   --no-session                   Don't save session (ephemeral)
   --models <patterns>            Comma-separated model patterns for Ctrl+P cycling
                                  Supports globs (anthropic/*, *sonnet*) and fuzzy matching
@@ -213,7 +221,8 @@ ${chalk.bold("Options:")}
   --no-prompt-templates          Disable prompt template discovery and loading
   --theme <path>                 Load a theme file or directory (can be used multiple times)
   --no-themes                    Disable theme discovery and loading
-  --export <file>                Export session file to HTML and exit
+  --export <id|jsonl>            Export a session (SQLite ID/prefix or .jsonl file) to HTML and exit
+  --export-jsonl <id|jsonl>      Export a session (SQLite ID/prefix or .jsonl file) to JSONL and exit
   --list-models [search]         List available models (with optional fuzzy search)
   --verbose                      Force verbose startup (overrides quietStartup setting)
   --help, -h                     Show this help
@@ -258,9 +267,13 @@ ${chalk.bold("Examples:")}
   # Read-only mode (no file modifications possible)
   ${APP_NAME} --tools read,grep,find,ls -p "Review the code in src/"
 
-  # Export a session file to HTML
+  # Export a session to HTML
+  ${APP_NAME} --export <session-id>
   ${APP_NAME} --export ~/${CONFIG_DIR_NAME}/agent/sessions/--path--/session.jsonl
   ${APP_NAME} --export session.jsonl output.html
+
+  # Export a session to JSONL
+  ${APP_NAME} --export-jsonl <session-id> output.jsonl
 
 ${chalk.bold("Environment Variables:")}
   ANTHROPIC_API_KEY                - Anthropic Claude API key

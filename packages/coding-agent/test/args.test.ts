@@ -69,6 +69,13 @@ describe("parseArgs", () => {
 		});
 	});
 
+	describe("--migrate-jsonl-sessions flag", () => {
+		test("parses --migrate-jsonl-sessions flag", () => {
+			const result = parseArgs(["--migrate-jsonl-sessions"]);
+			expect(result.migrateJsonlSessions).toBe(true);
+		});
+	});
+
 	describe("flags with values", () => {
 		test("parses --provider", () => {
 			const result = parseArgs(["--provider", "openai"]);
@@ -113,6 +120,11 @@ describe("parseArgs", () => {
 		test("parses --export", () => {
 			const result = parseArgs(["--export", "session.jsonl"]);
 			expect(result.export).toBe("session.jsonl");
+		});
+
+		test("parses --export-jsonl", () => {
+			const result = parseArgs(["--export-jsonl", "abc123"]);
+			expect(result.exportJsonl).toBe("abc123");
 		});
 
 		test("parses --thinking", () => {

@@ -235,6 +235,11 @@ export function getSessionsDir(): string {
 	return join(getAgentDir(), "sessions");
 }
 
+/** Get path to the global sessions SQLite database (canonical session store). */
+export function getSessionsDbPath(): string {
+	return join(getAgentDir(), "sessions.db");
+}
+
 /** Get path to debug log file */
 export function getDebugLogPath(): string {
 	return join(getAgentDir(), `${APP_NAME}-debug.log`);

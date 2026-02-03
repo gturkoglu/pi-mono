@@ -2,7 +2,6 @@ import type { AgentMessage } from "@mariozechner/pi-agent-core";
 import type { ImageContent, Message, TextContent } from "@mariozechner/pi-ai";
 import { randomUUID } from "crypto";
 import {
-	appendFileSync,
 	closeSync,
 	existsSync,
 	mkdirSync,
@@ -13,9 +12,8 @@ import {
 	statSync,
 	writeFileSync,
 } from "fs";
-import { readdir, readFile, stat } from "fs/promises";
-import { join, resolve } from "path";
-import { getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.js";
+import { dirname, isAbsolute, join, resolve } from "path";
+import { APP_NAME } from "../config.js";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
@@ -23,6 +21,7 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 } from "./messages.js";
+import { SessionsDb } from "./sessions-db.js";
 
 export const CURRENT_SESSION_VERSION = 3;
 
@@ -32,10 +31,12 @@ export interface SessionHeader {
 	id: string;
 	timestamp: string;
 	cwd: string;
+	/** Parent session ID (legacy JSONL used the parent session file path). */
 	parentSession?: string;
 }
 
 export interface NewSessionOptions {
+	/** Parent session ID */
 	parentSession?: string;
 }
 
@@ -162,27 +163,26 @@ export interface SessionContext {
 }
 
 export interface SessionInfo {
-	path: string;
 	id: string;
 	/** Working directory where the session was started. Empty string for old sessions. */
 	cwd: string;
 	/** User-defined display name from session_info entries. */
 	name?: string;
-	/** Path to the parent session (if this session was forked). */
-	parentSessionPath?: string;
+	/** Parent session ID (if this session was forked). */
+	parentSessionId?: string;
 	created: Date;
 	modified: Date;
 	messageCount: number;
 	firstMessage: string;
 	allMessagesText: string;
+	/** Legacy JSONL path (only set for sessions imported from .jsonl files). */
+	legacyPath?: string;
 }
 
 export type ReadonlySessionManager = Pick<
 	SessionManager,
 	| "getCwd"
-	| "getSessionDir"
 	| "getSessionId"
-	| "getSessionFile"
 	| "getLeafId"
 	| "getLeafEntry"
 	| "getEntry"
@@ -413,19 +413,6 @@ export function buildSessionContext(
 	return { messages, thinkingLevel, model };
 }
 
-/**
- * Compute the default session directory for a cwd.
- * Encodes cwd into a safe directory name under ~/.pi/agent/sessions/.
- */
-function getDefaultSessionDir(cwd: string): string {
-	const safePath = `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
-	const sessionDir = join(getDefaultAgentDir(), "sessions", safePath);
-	if (!existsSync(sessionDir)) {
-		mkdirSync(sessionDir, { recursive: true });
-	}
-	return sessionDir;
-}
-
 /** Exported for testing */
 export function loadEntriesFromFile(filePath: string): FileEntry[] {
 	if (!existsSync(filePath)) return [];
@@ -485,172 +472,10 @@ export function findMostRecentSession(sessionDir: string): string | null {
 	}
 }
 
-function isMessageWithContent(message: AgentMessage): message is Message {
-	return typeof (message as Message).role === "string" && "content" in message;
-}
-
-function extractTextContent(message: Message): string {
-	const content = message.content;
-	if (typeof content === "string") {
-		return content;
-	}
-	return content
-		.filter((block): block is TextContent => block.type === "text")
-		.map((block) => block.text)
-		.join(" ");
-}
-
-function getLastActivityTime(entries: FileEntry[]): number | undefined {
-	let lastActivityTime: number | undefined;
-
-	for (const entry of entries) {
-		if (entry.type !== "message") continue;
-
-		const message = (entry as SessionMessageEntry).message;
-		if (!isMessageWithContent(message)) continue;
-		if (message.role !== "user" && message.role !== "assistant") continue;
-
-		const msgTimestamp = (message as { timestamp?: number }).timestamp;
-		if (typeof msgTimestamp === "number") {
-			lastActivityTime = Math.max(lastActivityTime ?? 0, msgTimestamp);
-			continue;
-		}
-
-		const entryTimestamp = (entry as SessionEntryBase).timestamp;
-		if (typeof entryTimestamp === "string") {
-			const t = new Date(entryTimestamp).getTime();
-			if (!Number.isNaN(t)) {
-				lastActivityTime = Math.max(lastActivityTime ?? 0, t);
-			}
-		}
-	}
-
-	return lastActivityTime;
-}
-
-function getSessionModifiedDate(entries: FileEntry[], header: SessionHeader, statsMtime: Date): Date {
-	const lastActivityTime = getLastActivityTime(entries);
-	if (typeof lastActivityTime === "number" && lastActivityTime > 0) {
-		return new Date(lastActivityTime);
-	}
-
-	const headerTime = typeof header.timestamp === "string" ? new Date(header.timestamp).getTime() : NaN;
-	return !Number.isNaN(headerTime) ? new Date(headerTime) : statsMtime;
-}
-
-async function buildSessionInfo(filePath: string): Promise<SessionInfo | null> {
-	try {
-		const content = await readFile(filePath, "utf8");
-		const entries: FileEntry[] = [];
-		const lines = content.trim().split("\n");
-
-		for (const line of lines) {
-			if (!line.trim()) continue;
-			try {
-				entries.push(JSON.parse(line) as FileEntry);
-			} catch {
-				// Skip malformed lines
-			}
-		}
-
-		if (entries.length === 0) return null;
-		const header = entries[0];
-		if (header.type !== "session") return null;
-
-		const stats = await stat(filePath);
-		let messageCount = 0;
-		let firstMessage = "";
-		const allMessages: string[] = [];
-		let name: string | undefined;
-
-		for (const entry of entries) {
-			// Extract session name (use latest)
-			if (entry.type === "session_info") {
-				const infoEntry = entry as SessionInfoEntry;
-				if (infoEntry.name) {
-					name = infoEntry.name.trim();
-				}
-			}
-
-			if (entry.type !== "message") continue;
-			messageCount++;
-
-			const message = (entry as SessionMessageEntry).message;
-			if (!isMessageWithContent(message)) continue;
-			if (message.role !== "user" && message.role !== "assistant") continue;
-
-			const textContent = extractTextContent(message);
-			if (!textContent) continue;
-
-			allMessages.push(textContent);
-			if (!firstMessage && message.role === "user") {
-				firstMessage = textContent;
-			}
-		}
-
-		const cwd = typeof (header as SessionHeader).cwd === "string" ? (header as SessionHeader).cwd : "";
-		const parentSessionPath = (header as SessionHeader).parentSession;
-
-		const modified = getSessionModifiedDate(entries, header as SessionHeader, stats.mtime);
-
-		return {
-			path: filePath,
-			id: (header as SessionHeader).id,
-			cwd,
-			name,
-			parentSessionPath,
-			created: new Date((header as SessionHeader).timestamp),
-			modified,
-			messageCount,
-			firstMessage: firstMessage || "(no messages)",
-			allMessagesText: allMessages.join(" "),
-		};
-	} catch {
-		return null;
-	}
-}
-
 export type SessionListProgress = (loaded: number, total: number) => void;
 
-async function listSessionsFromDir(
-	dir: string,
-	onProgress?: SessionListProgress,
-	progressOffset = 0,
-	progressTotal?: number,
-): Promise<SessionInfo[]> {
-	const sessions: SessionInfo[] = [];
-	if (!existsSync(dir)) {
-		return sessions;
-	}
-
-	try {
-		const dirEntries = await readdir(dir);
-		const files = dirEntries.filter((f) => f.endsWith(".jsonl")).map((f) => join(dir, f));
-		const total = progressTotal ?? files.length;
-
-		let loaded = 0;
-		const results = await Promise.all(
-			files.map(async (file) => {
-				const info = await buildSessionInfo(file);
-				loaded++;
-				onProgress?.(progressOffset + loaded, total);
-				return info;
-			}),
-		);
-		for (const info of results) {
-			if (info) {
-				sessions.push(info);
-			}
-		}
-	} catch {
-		// Return empty list on error
-	}
-
-	return sessions;
-}
-
 /**
- * Manages conversation sessions as append-only trees stored in JSONL files.
+ * Manages conversation sessions as append-only trees stored in a global SQLite database.
  *
  * Each session entry has an id and parentId forming a tree structure. The "leaf"
  * pointer tracks the current position. Appending creates a child of the current leaf.
@@ -662,8 +487,6 @@ async function listSessionsFromDir(
  */
 export class SessionManager {
 	private sessionId: string = "";
-	private sessionFile: string | undefined;
-	private sessionDir: string;
 	private cwd: string;
 	private persist: boolean;
 	private flushed: boolean = false;
@@ -672,55 +495,40 @@ export class SessionManager {
 	private labelsById: Map<string, string> = new Map();
 	private leafId: string | null = null;
 
-	private constructor(cwd: string, sessionDir: string, sessionFile: string | undefined, persist: boolean) {
+	private constructor(cwd: string, persist: boolean, openSessionId?: string) {
 		this.cwd = cwd;
-		this.sessionDir = sessionDir;
 		this.persist = persist;
-		if (persist && sessionDir && !existsSync(sessionDir)) {
-			mkdirSync(sessionDir, { recursive: true });
-		}
 
-		if (sessionFile) {
-			this.setSessionFile(sessionFile);
+		if (openSessionId) {
+			this.openSession(openSessionId);
 		} else {
 			this.newSession();
 		}
 	}
 
-	/** Switch to a different session file (used for resume and branching) */
-	setSessionFile(sessionFile: string): void {
-		this.sessionFile = resolve(sessionFile);
-		if (existsSync(this.sessionFile)) {
-			this.fileEntries = loadEntriesFromFile(this.sessionFile);
-
-			// If file was empty or corrupted (no valid header), truncate and start fresh
-			// to avoid appending messages without a session header (which breaks the session)
-			if (this.fileEntries.length === 0) {
-				const explicitPath = this.sessionFile;
-				this.newSession();
-				this.sessionFile = explicitPath;
-				this._rewriteFile();
-				this.flushed = true;
-				return;
-			}
-
-			const header = this.fileEntries.find((e) => e.type === "session") as SessionHeader | undefined;
-			this.sessionId = header?.id ?? randomUUID();
-
-			if (migrateToCurrentVersion(this.fileEntries)) {
-				this._rewriteFile();
-			}
-
-			this._buildIndex();
-			this.flushed = true;
-		} else {
-			const explicitPath = this.sessionFile;
-			this.newSession();
-			this.sessionFile = explicitPath; // preserve explicit path from --session flag
+	/** Switch to a different session by ID (used for resume). */
+	openSession(sessionId: string): void {
+		if (!this.persist) {
+			throw new Error("Cannot open persisted sessions in in-memory mode");
 		}
+
+		const loaded = SessionsDb.get().loadSession(sessionId);
+		if (!loaded) {
+			throw new Error(`Session not found: ${sessionId}`);
+		}
+
+		this.sessionId = loaded.header.id;
+		this.fileEntries = [loaded.header, ...loaded.entries];
+		this._buildIndex();
+		this.flushed = true;
 	}
 
-	newSession(options?: NewSessionOptions): string | undefined {
+	/** Backward-compatible alias (legacy name). */
+	setSessionFile(sessionId: string): void {
+		this.openSession(sessionId);
+	}
+
+	newSession(options?: NewSessionOptions): void {
 		this.sessionId = randomUUID();
 		const timestamp = new Date().toISOString();
 		const header: SessionHeader = {
@@ -736,12 +544,6 @@ export class SessionManager {
 		this.labelsById.clear();
 		this.leafId = null;
 		this.flushed = false;
-
-		if (this.persist) {
-			const fileTimestamp = timestamp.replace(/[:.]/g, "-");
-			this.sessionFile = join(this.getSessionDir(), `${fileTimestamp}_${this.sessionId}.jsonl`);
-		}
-		return this.sessionFile;
 	}
 
 	private _buildIndex(): void {
@@ -762,12 +564,6 @@ export class SessionManager {
 		}
 	}
 
-	private _rewriteFile(): void {
-		if (!this.persist || !this.sessionFile) return;
-		const content = `${this.fileEntries.map((e) => JSON.stringify(e)).join("\n")}\n`;
-		writeFileSync(this.sessionFile, content);
-	}
-
 	isPersisted(): boolean {
 		return this.persist;
 	}
@@ -776,31 +572,25 @@ export class SessionManager {
 		return this.cwd;
 	}
 
-	getSessionDir(): string {
-		return this.sessionDir;
-	}
-
 	getSessionId(): string {
 		return this.sessionId;
 	}
 
-	getSessionFile(): string | undefined {
-		return this.sessionFile;
-	}
-
 	_persist(entry: SessionEntry): void {
-		if (!this.persist || !this.sessionFile) return;
+		if (!this.persist) return;
 
+		// Preserve legacy behavior: don't persist sessions until the first assistant message exists
 		const hasAssistant = this.fileEntries.some((e) => e.type === "message" && e.message.role === "assistant");
 		if (!hasAssistant) return;
 
+		const db = SessionsDb.get();
 		if (!this.flushed) {
-			for (const e of this.fileEntries) {
-				appendFileSync(this.sessionFile, `${JSON.stringify(e)}\n`);
-			}
+			const header = this.getHeader();
+			if (!header) return;
+			db.writeFullSession(header, this.getEntries());
 			this.flushed = true;
 		} else {
-			appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
+			db.appendEntry(this.sessionId, entry);
 		}
 	}
 
@@ -1145,11 +935,13 @@ export class SessionManager {
 	}
 
 	/**
-	 * Create a new session file containing only the path from root to the specified leaf.
+	 * Create a new session containing only the path from root to the specified leaf.
 	 * Useful for extracting a single conversation path from a branched session.
-	 * Returns the new session file path, or undefined if not persisting.
+	 *
+	 * In the SQLite backend this creates a new session row and copies the path entries.
+	 * Returns the new session ID.
 	 */
-	createBranchedSession(leafId: string): string | undefined {
+	createBranchedSession(leafId: string): string {
 		const path = this.getBranch(leafId);
 		if (path.length === 0) {
 			throw new Error(`Entry ${leafId} not found`);
@@ -1158,10 +950,9 @@ export class SessionManager {
 		// Filter out LabelEntry from path - we'll recreate them from the resolved map
 		const pathWithoutLabels = path.filter((e) => e.type !== "label");
 
+		const previousSessionId = this.sessionId;
 		const newSessionId = randomUUID();
 		const timestamp = new Date().toISOString();
-		const fileTimestamp = timestamp.replace(/[:.]/g, "-");
-		const newSessionFile = join(this.getSessionDir(), `${fileTimestamp}_${newSessionId}.jsonl`);
 
 		const header: SessionHeader = {
 			type: "session",
@@ -1169,7 +960,7 @@ export class SessionManager {
 			id: newSessionId,
 			timestamp,
 			cwd: this.cwd,
-			parentSession: this.persist ? this.sessionFile : undefined,
+			parentSession: this.persist ? previousSessionId : undefined,
 		};
 
 		// Collect labels for entries in the path
@@ -1181,36 +972,7 @@ export class SessionManager {
 			}
 		}
 
-		if (this.persist) {
-			appendFileSync(newSessionFile, `${JSON.stringify(header)}\n`);
-			for (const entry of pathWithoutLabels) {
-				appendFileSync(newSessionFile, `${JSON.stringify(entry)}\n`);
-			}
-			// Write fresh label entries at the end
-			const lastEntryId = pathWithoutLabels[pathWithoutLabels.length - 1]?.id || null;
-			let parentId = lastEntryId;
-			const labelEntries: LabelEntry[] = [];
-			for (const { targetId, label } of labelsToWrite) {
-				const labelEntry: LabelEntry = {
-					type: "label",
-					id: generateId(new Set(pathEntryIds)),
-					parentId,
-					timestamp: new Date().toISOString(),
-					targetId,
-					label,
-				};
-				appendFileSync(newSessionFile, `${JSON.stringify(labelEntry)}\n`);
-				pathEntryIds.add(labelEntry.id);
-				labelEntries.push(labelEntry);
-				parentId = labelEntry.id;
-			}
-			this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
-			this.sessionId = newSessionId;
-			this._buildIndex();
-			return newSessionFile;
-		}
-
-		// In-memory mode: replace current session with the path + labels
+		// Create fresh label entries at the end (both persisted and in-memory)
 		const labelEntries: LabelEntry[] = [];
 		let parentId = pathWithoutLabels[pathWithoutLabels.length - 1]?.id || null;
 		for (const { targetId, label } of labelsToWrite) {
@@ -1225,116 +987,99 @@ export class SessionManager {
 			labelEntries.push(labelEntry);
 			parentId = labelEntry.id;
 		}
-		this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
+		const newEntries = [...pathWithoutLabels, ...labelEntries];
+
+		// Persist immediately if persistence is enabled AND there is at least one assistant message.
+		if (this.persist) {
+			const hasAssistant = newEntries.some((e) => e.type === "message" && e.message.role === "assistant");
+			if (hasAssistant) {
+				SessionsDb.get().writeFullSession(header, newEntries);
+				this.flushed = true;
+			} else {
+				this.flushed = false;
+			}
+		}
+
+		this.fileEntries = [header, ...newEntries];
 		this.sessionId = newSessionId;
 		this._buildIndex();
-		return undefined;
+		return newSessionId;
 	}
 
 	/**
 	 * Create a new session.
 	 * @param cwd Working directory (stored in session header)
-	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
 	 */
-	static create(cwd: string, sessionDir?: string): SessionManager {
-		const dir = sessionDir ?? getDefaultSessionDir(cwd);
-		return new SessionManager(cwd, dir, undefined, true);
+	static create(cwd: string): SessionManager {
+		return new SessionManager(cwd, true);
 	}
 
 	/**
-	 * Open a specific session file.
-	 * @param path Path to session file
-	 * @param sessionDir Optional session directory for /new or /branch. If omitted, derives from file's parent.
+	 * Open a persisted session by ID.
+	 * @param sessionId Session ID
+	 * @param cwd Working directory (used for filtering /continue semantics and UI)
 	 */
-	static open(path: string, sessionDir?: string): SessionManager {
-		// Extract cwd from session header if possible, otherwise use process.cwd()
-		const entries = loadEntriesFromFile(path);
-		const header = entries.find((e) => e.type === "session") as SessionHeader | undefined;
-		const cwd = header?.cwd ?? process.cwd();
-		// If no sessionDir provided, derive from file's parent directory
-		const dir = sessionDir ?? resolve(path, "..");
-		return new SessionManager(cwd, dir, path, true);
+	static open(sessionId: string, cwd: string = process.cwd()): SessionManager {
+		return new SessionManager(cwd, true, sessionId);
 	}
 
 	/**
 	 * Continue the most recent session, or create new if none.
 	 * @param cwd Working directory
-	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
 	 */
-	static continueRecent(cwd: string, sessionDir?: string): SessionManager {
-		const dir = sessionDir ?? getDefaultSessionDir(cwd);
-		const mostRecent = findMostRecentSession(dir);
+	static continueRecent(cwd: string): SessionManager {
+		const mostRecent = SessionsDb.get().findMostRecentSessionId(cwd);
 		if (mostRecent) {
-			return new SessionManager(cwd, dir, mostRecent, true);
+			return new SessionManager(cwd, true, mostRecent);
 		}
-		return new SessionManager(cwd, dir, undefined, true);
+		return new SessionManager(cwd, true);
 	}
 
 	/** Create an in-memory session (no file persistence) */
 	static inMemory(cwd: string = process.cwd()): SessionManager {
-		return new SessionManager(cwd, "", undefined, false);
+		return new SessionManager(cwd, false);
 	}
 
 	/**
 	 * Fork a session from another project directory into the current project.
 	 * Creates a new session in the target cwd with the full history from the source session.
-	 * @param sourcePath Path to the source session file
+	 * @param sourceSessionId ID of the source session
 	 * @param targetCwd Target working directory (where the new session will be stored)
-	 * @param sessionDir Optional session directory. If omitted, uses default for targetCwd.
 	 */
-	static forkFrom(sourcePath: string, targetCwd: string, sessionDir?: string): SessionManager {
-		const sourceEntries = loadEntriesFromFile(sourcePath);
-		if (sourceEntries.length === 0) {
-			throw new Error(`Cannot fork: source session file is empty or invalid: ${sourcePath}`);
+	static forkFrom(sourceSessionId: string, targetCwd: string): SessionManager {
+		const loaded = SessionsDb.get().loadSession(sourceSessionId);
+		if (!loaded) {
+			throw new Error(`Cannot fork: session not found: ${sourceSessionId}`);
 		}
 
-		const sourceHeader = sourceEntries.find((e) => e.type === "session") as SessionHeader | undefined;
-		if (!sourceHeader) {
-			throw new Error(`Cannot fork: source session has no header: ${sourcePath}`);
-		}
-
-		const dir = sessionDir ?? getDefaultSessionDir(targetCwd);
-		if (!existsSync(dir)) {
-			mkdirSync(dir, { recursive: true });
-		}
-
-		// Create new session file with new ID but forked content
 		const newSessionId = randomUUID();
 		const timestamp = new Date().toISOString();
-		const fileTimestamp = timestamp.replace(/[:.]/g, "-");
-		const newSessionFile = join(dir, `${fileTimestamp}_${newSessionId}.jsonl`);
-
-		// Write new header pointing to source as parent, with updated cwd
-		const newHeader: SessionHeader = {
+		const header: SessionHeader = {
 			type: "session",
 			version: CURRENT_SESSION_VERSION,
 			id: newSessionId,
 			timestamp,
 			cwd: targetCwd,
-			parentSession: sourcePath,
+			parentSession: sourceSessionId,
 		};
-		appendFileSync(newSessionFile, `${JSON.stringify(newHeader)}\n`);
-
-		// Copy all non-header entries from source
-		for (const entry of sourceEntries) {
-			if (entry.type !== "session") {
-				appendFileSync(newSessionFile, `${JSON.stringify(entry)}\n`);
-			}
-		}
-
-		return new SessionManager(targetCwd, dir, newSessionFile, true);
+		const entries = loaded.entries;
+		SessionsDb.get().writeFullSession(header, entries);
+		const mgr = new SessionManager(targetCwd, true);
+		mgr.sessionId = newSessionId;
+		mgr.fileEntries = [header, ...entries];
+		mgr._buildIndex();
+		mgr.flushed = true;
+		return mgr;
 	}
 
 	/**
 	 * List all sessions for a directory.
-	 * @param cwd Working directory (used to compute default session directory)
-	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
+	 * @param cwd Working directory
 	 * @param onProgress Optional callback for progress updates (loaded, total)
 	 */
-	static async list(cwd: string, sessionDir?: string, onProgress?: SessionListProgress): Promise<SessionInfo[]> {
-		const dir = sessionDir ?? getDefaultSessionDir(cwd);
-		const sessions = await listSessionsFromDir(dir, onProgress);
-		sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
+	static async list(cwd: string, onProgress?: SessionListProgress): Promise<SessionInfo[]> {
+		const sessions = SessionsDb.get().listSessionsByCwd(cwd);
+		onProgress?.(sessions.length, sessions.length);
 		return sessions;
 	}
 
@@ -1343,52 +1088,114 @@ export class SessionManager {
 	 * @param onProgress Optional callback for progress updates (loaded, total)
 	 */
 	static async listAll(onProgress?: SessionListProgress): Promise<SessionInfo[]> {
-		const sessionsDir = getSessionsDir();
+		const sessions = SessionsDb.get().listAllSessions();
+		onProgress?.(sessions.length, sessions.length);
+		return sessions;
+	}
 
-		try {
-			if (!existsSync(sessionsDir)) {
-				return [];
-			}
-			const entries = await readdir(sessionsDir, { withFileTypes: true });
-			const dirs = entries.filter((e) => e.isDirectory()).map((e) => join(sessionsDir, e.name));
-
-			// Count total files first for accurate progress
-			let totalFiles = 0;
-			const dirFiles: string[][] = [];
-			for (const dir of dirs) {
-				try {
-					const files = (await readdir(dir)).filter((f) => f.endsWith(".jsonl"));
-					dirFiles.push(files.map((f) => join(dir, f)));
-					totalFiles += files.length;
-				} catch {
-					dirFiles.push([]);
-				}
-			}
-
-			// Process all files with progress tracking
-			let loaded = 0;
-			const sessions: SessionInfo[] = [];
-			const allFiles = dirFiles.flat();
-
-			const results = await Promise.all(
-				allFiles.map(async (file) => {
-					const info = await buildSessionInfo(file);
-					loaded++;
-					onProgress?.(loaded, totalFiles);
-					return info;
-				}),
-			);
-
-			for (const info of results) {
-				if (info) {
-					sessions.push(info);
-				}
-			}
-
-			sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
-			return sessions;
-		} catch {
-			return [];
+	/**
+	 * Import a legacy JSONL session file into the SQLite store.
+	 * Returns the imported session ID.
+	 */
+	static importFromJsonl(filePath: string): string {
+		const absPath = resolve(filePath);
+		const entries = loadEntriesFromFile(absPath);
+		if (entries.length === 0) {
+			throw new Error(`Invalid or empty session file: ${absPath}`);
 		}
+		const header = entries.find((e) => e.type === "session") as SessionHeader | undefined;
+		if (!header) {
+			throw new Error(`Invalid session file (missing header): ${absPath}`);
+		}
+
+		// Migrate in-memory to current version before importing
+		migrateToCurrentVersion(entries);
+		const migratedHeader = entries.find((e) => e.type === "session") as SessionHeader;
+
+		// Resolve legacy parentSession file path to parent session ID if possible.
+		if (typeof migratedHeader.parentSession === "string") {
+			const p = migratedHeader.parentSession;
+			if (p.includes("/") || p.includes("\\") || p.endsWith(".jsonl")) {
+				try {
+					const parentPath = isAbsolute(p) ? p : resolve(dirname(absPath), p);
+					const parentEntries = loadEntriesFromFile(parentPath);
+					const parentHeader = parentEntries.find((e) => e.type === "session") as SessionHeader | undefined;
+					migratedHeader.parentSession = parentHeader?.id;
+				} catch {
+					migratedHeader.parentSession = undefined;
+				}
+			}
+		}
+
+		const sessionEntries = entries.filter((e): e is SessionEntry => e.type !== "session");
+		SessionsDb.get().writeFullSession(migratedHeader, sessionEntries, { legacyJsonlPath: absPath });
+		return migratedHeader.id;
+	}
+
+	/**
+	 * Export a session from the SQLite store to JSONL.
+	 * Returns the written file path.
+	 */
+	static exportToJsonl(sessionId: string, outputPath?: string): string {
+		const loaded = SessionsDb.get().loadSession(sessionId);
+		if (!loaded) {
+			throw new Error(`Session not found: ${sessionId}`);
+		}
+		const idPrefix = sessionId.slice(0, 8);
+		const out = outputPath ?? `${APP_NAME}-session-${idPrefix}.jsonl`;
+		mkdirSync(dirname(resolve(out)), { recursive: true, mode: 0o700 });
+		const lines = [JSON.stringify(loaded.header), ...loaded.entries.map((e) => JSON.stringify(e))];
+		writeFileSync(out, `${lines.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
+		return out;
+	}
+
+	/** Export the currently loaded session (in-memory or persisted) to JSONL. */
+	exportToJsonl(outputPath?: string): string {
+		const header = this.getHeader();
+		if (!header) {
+			throw new Error("Session header missing");
+		}
+		const idPrefix = this.sessionId.slice(0, 8);
+		const out = outputPath ?? `${APP_NAME}-session-${idPrefix}.jsonl`;
+		mkdirSync(dirname(resolve(out)), { recursive: true, mode: 0o700 });
+		const entries = this.getEntries();
+		const lines = [JSON.stringify(header), ...entries.map((e) => JSON.stringify(e))];
+		writeFileSync(out, `${lines.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
+		return out;
+	}
+
+	/** Soft-delete a session by ID. */
+	static delete(sessionId: string): void {
+		SessionsDb.get().softDeleteSession(sessionId);
+	}
+
+	/**
+	 * Rename a session by appending a session_info entry.
+	 * This does NOT affect the session modified timestamp (matches JSONL behavior).
+	 */
+	static appendSessionInfoToSession(sessionId: string, name: string): void {
+		const db = SessionsDb.get();
+		const parentId = db.getLeafId(sessionId);
+		if (!parentId) {
+			throw new Error(`Session has no entries: ${sessionId}`);
+		}
+		const entry: SessionInfoEntry = {
+			type: "session_info",
+			id: randomUUID().slice(0, 8),
+			parentId,
+			timestamp: new Date().toISOString(),
+			name: name.trim(),
+		};
+		// Retry on ID collision (extremely unlikely)
+		for (let i = 0; i < 10; i++) {
+			try {
+				if (i > 0) entry.id = randomUUID().slice(0, 8);
+				db.appendEntry(sessionId, entry);
+				return;
+			} catch {
+				// try again
+			}
+		}
+		throw new Error("Failed to append session_info entry (too many ID collisions)");
 	}
 }

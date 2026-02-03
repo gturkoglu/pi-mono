@@ -19,11 +19,59 @@ export interface MatchResult {
 	score: number;
 }
 
+// =============================================================================
+// Optional FTS5 pruning helpers
+// =============================================================================
+
+function escapeFtsToken(token: string): string {
+	// FTS5 query syntax is picky. Safest is quoting terms that may contain special chars.
+	const escaped = token.replace(/"/g, '""').trim();
+	if (!escaped) return "";
+	// If it's purely alphanumeric, we can use prefix queries (term*) without quotes.
+	if (/^[a-zA-Z0-9]+$/.test(escaped)) {
+		return `${escaped}*`;
+	}
+	return `"${escaped}"`;
+}
+
+export function buildFtsQuery(parsed: ParsedSearchQuery): string | null {
+	if (parsed.mode !== "tokens") return null;
+	const parts: string[] = [];
+	for (const t of parsed.tokens) {
+		const v = t.value.trim();
+		if (!v) continue;
+		if (t.kind === "phrase") {
+			// Keep phrase as a phrase query.
+			parts.push(`"${v.replace(/"/g, '""')}"`);
+			continue;
+		}
+		parts.push(escapeFtsToken(v));
+	}
+	const q = parts.filter(Boolean).join(" AND ");
+	return q || null;
+}
+
+export function shouldUseFtsPrune(parsed: ParsedSearchQuery): boolean {
+	// Only prune for token mode. Regex must remain full-scan.
+	if (parsed.mode !== "tokens") return false;
+	// If query contains no tokens, don't prune.
+	if (parsed.tokens.length === 0) return false;
+	// Fuzzy subsequence queries like "cfg" often won't be well-served by FTS; keep full scan for short tokens.
+	for (const t of parsed.tokens) {
+		if (t.kind !== "fuzzy") continue;
+		const v = t.value.trim();
+		if (v.length > 0 && v.length < 4) return false;
+	}
+	return true;
+}
+
 function normalizeWhitespaceLower(text: string): string {
 	return text.toLowerCase().replace(/\s+/g, " ").trim();
 }
 
-function getSessionSearchText(session: SessionInfo): string {
+export type SessionSearchTextProvider = (session: SessionInfo) => string;
+
+function defaultGetSessionSearchText(session: SessionInfo): string {
 	return `${session.id} ${session.name ?? ""} ${session.allMessagesText} ${session.cwd}`;
 }
 
@@ -113,8 +161,12 @@ export function parseSearchQuery(query: string): ParsedSearchQuery {
 	return { mode: "tokens", tokens, regex: null };
 }
 
-export function matchSession(session: SessionInfo, parsed: ParsedSearchQuery): MatchResult {
-	const text = getSessionSearchText(session);
+export function matchSession(
+	session: SessionInfo,
+	parsed: ParsedSearchQuery,
+	getText: SessionSearchTextProvider = defaultGetSessionSearchText,
+): MatchResult {
+	const text = getText(session);
 
 	if (parsed.mode === "regex") {
 		if (!parsed.regex) {
@@ -158,6 +210,7 @@ export function filterAndSortSessions(
 	query: string,
 	sortMode: SortMode,
 	nameFilter: NameFilter = "all",
+	getText: SessionSearchTextProvider = defaultGetSessionSearchText,
 ): SessionInfo[] {
 	const nameFiltered =
 		nameFilter === "all" ? sessions : sessions.filter((session) => matchesNameFilter(session, nameFilter));
@@ -171,7 +224,7 @@ export function filterAndSortSessions(
 	if (sortMode === "recent") {
 		const filtered: SessionInfo[] = [];
 		for (const s of nameFiltered) {
-			const res = matchSession(s, parsed);
+			const res = matchSession(s, parsed, getText);
 			if (res.matches) filtered.push(s);
 		}
 		return filtered;
@@ -180,7 +233,7 @@ export function filterAndSortSessions(
 	// Relevance mode: sort by score, tie-break by modified desc.
 	const scored: { session: SessionInfo; score: number }[] = [];
 	for (const s of nameFiltered) {
-		const res = matchSession(s, parsed);
+		const res = matchSession(s, parsed, getText);
 		if (!res.matches) continue;
 		scored.push({ session: s, score: res.score });
 	}

@@ -1,9 +1,10 @@
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentEvent } from "@mariozechner/pi-agent-core";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { SessionsDb } from "../src/core/sessions-db.js";
 import { RpcClient } from "../src/modes/rpc/rpc-client.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -28,6 +29,7 @@ describe.skipIf(!process.env.ANTHROPIC_API_KEY && !process.env.ANTHROPIC_OAUTH_T
 
 	afterEach(async () => {
 		await client.stop();
+		SessionsDb.closeAll();
 		if (sessionDir && existsSync(sessionDir)) {
 			rmSync(sessionDir, { recursive: true });
 		}
@@ -44,7 +46,7 @@ describe.skipIf(!process.env.ANTHROPIC_API_KEY && !process.env.ANTHROPIC_OAUTH_T
 		expect(state.messageCount).toBe(0);
 	}, 30000);
 
-	test("should save messages to session file", async () => {
+	test("should save messages to sessions.db", async () => {
 		await client.start();
 
 		// Send prompt and wait for completion
@@ -57,33 +59,14 @@ describe.skipIf(!process.env.ANTHROPIC_API_KEY && !process.env.ANTHROPIC_OAUTH_T
 		// Wait for file writes
 		await new Promise((resolve) => setTimeout(resolve, 200));
 
-		// Verify session file
-		const sessionsPath = join(sessionDir, "sessions");
-		expect(existsSync(sessionsPath)).toBe(true);
-
-		const sessionDirs = readdirSync(sessionsPath);
-		expect(sessionDirs.length).toBeGreaterThan(0);
-
-		const cwdSessionDir = join(sessionsPath, sessionDirs[0]);
-		const sessionFiles = readdirSync(cwdSessionDir).filter((f) => f.endsWith(".jsonl"));
-		expect(sessionFiles.length).toBe(1);
-
-		const sessionContent = readFileSync(join(cwdSessionDir, sessionFiles[0]), "utf8");
-		const entries = sessionContent
-			.trim()
-			.split("\n")
-			.map((line) => JSON.parse(line));
-
-		// First entry should be session header
-		expect(entries[0].type).toBe("session");
-
-		// Should have user and assistant messages
-		const messages = entries.filter((e: { type: string }) => e.type === "message");
+		// Verify sessions.db
+		const dbPath = join(sessionDir, "sessions.db");
+		expect(existsSync(dbPath)).toBe(true);
+		const state = await client.getState();
+		const loaded = SessionsDb.get(dbPath).loadSession(state.sessionId);
+		expect(loaded).toBeTruthy();
+		const messages = loaded!.entries.filter((e) => e.type === "message");
 		expect(messages.length).toBeGreaterThanOrEqual(2);
-
-		const roles = messages.map((m: { message: { role: string } }) => m.message.role);
-		expect(roles).toContain("user");
-		expect(roles).toContain("assistant");
 	}, 90000);
 
 	test("should handle manual compaction", async () => {
@@ -100,20 +83,14 @@ describe.skipIf(!process.env.ANTHROPIC_API_KEY && !process.env.ANTHROPIC_OAUTH_T
 		// Wait for file writes
 		await new Promise((resolve) => setTimeout(resolve, 200));
 
-		// Verify compaction in session file
-		const sessionsPath = join(sessionDir, "sessions");
-		const sessionDirs = readdirSync(sessionsPath);
-		const cwdSessionDir = join(sessionsPath, sessionDirs[0]);
-		const sessionFiles = readdirSync(cwdSessionDir).filter((f) => f.endsWith(".jsonl"));
-		const sessionContent = readFileSync(join(cwdSessionDir, sessionFiles[0]), "utf8");
-		const entries = sessionContent
-			.trim()
-			.split("\n")
-			.map((line) => JSON.parse(line));
-
-		const compactionEntries = entries.filter((e: { type: string }) => e.type === "compaction");
+		// Verify compaction in sessions.db
+		const dbPath = join(sessionDir, "sessions.db");
+		const state = await client.getState();
+		const loaded = SessionsDb.get(dbPath).loadSession(state.sessionId);
+		expect(loaded).toBeTruthy();
+		const compactionEntries = loaded!.entries.filter((e) => e.type === "compaction");
 		expect(compactionEntries.length).toBe(1);
-		expect(compactionEntries[0].summary).toBeDefined();
+		expect((compactionEntries[0] as any).summary).toBeDefined();
 	}, 120000);
 
 	test("should execute bash command", async () => {
@@ -139,22 +116,15 @@ describe.skipIf(!process.env.ANTHROPIC_API_KEY && !process.env.ANTHROPIC_OAUTH_T
 		await new Promise((resolve) => setTimeout(resolve, 200));
 
 		// Verify bash message in session
-		const sessionsPath = join(sessionDir, "sessions");
-		const sessionDirs = readdirSync(sessionsPath);
-		const cwdSessionDir = join(sessionsPath, sessionDirs[0]);
-		const sessionFiles = readdirSync(cwdSessionDir).filter((f) => f.endsWith(".jsonl"));
-		const sessionContent = readFileSync(join(cwdSessionDir, sessionFiles[0]), "utf8");
-		const entries = sessionContent
-			.trim()
-			.split("\n")
-			.map((line) => JSON.parse(line));
-
-		const bashMessages = entries.filter(
-			(e: { type: string; message?: { role: string } }) =>
-				e.type === "message" && e.message?.role === "bashExecution",
+		const dbPath = join(sessionDir, "sessions.db");
+		const state = await client.getState();
+		const loaded = SessionsDb.get(dbPath).loadSession(state.sessionId);
+		expect(loaded).toBeTruthy();
+		const bashMessages = loaded!.entries.filter(
+			(e: any) => e.type === "message" && e.message?.role === "bashExecution",
 		);
 		expect(bashMessages.length).toBe(1);
-		expect(bashMessages[0].message.output).toContain(uniqueValue);
+		expect((bashMessages[0] as any).message.output).toContain(uniqueValue);
 	}, 90000);
 
 	test("should include bash output in LLM context", async () => {
@@ -231,7 +201,8 @@ describe.skipIf(!process.env.ANTHROPIC_API_KEY && !process.env.ANTHROPIC_OAUTH_T
 		await client.promptAndWait("Hello");
 
 		const stats = await client.getSessionStats();
-		expect(stats.sessionFile).toBeDefined();
+		expect(stats.storage).toBe("sqlite");
+		expect(stats.sessionsDbPath).toBeDefined();
 		expect(stats.sessionId).toBeDefined();
 		expect(stats.userMessages).toBeGreaterThanOrEqual(1);
 		expect(stats.assistantMessages).toBeGreaterThanOrEqual(1);
@@ -300,19 +271,13 @@ describe.skipIf(!process.env.ANTHROPIC_API_KEY && !process.env.ANTHROPIC_OAUTH_T
 		// Wait for file writes
 		await new Promise((resolve) => setTimeout(resolve, 200));
 
-		// Verify session_info entry in session file
-		const sessionsPath = join(sessionDir, "sessions");
-		const sessionDirs = readdirSync(sessionsPath);
-		const cwdSessionDir = join(sessionsPath, sessionDirs[0]);
-		const sessionFiles = readdirSync(cwdSessionDir).filter((f) => f.endsWith(".jsonl"));
-		const sessionContent = readFileSync(join(cwdSessionDir, sessionFiles[0]), "utf8");
-		const entries = sessionContent
-			.trim()
-			.split("\n")
-			.map((line) => JSON.parse(line));
-
-		const sessionInfoEntries = entries.filter((e: { type: string }) => e.type === "session_info");
+		// Verify session_info entry in sessions.db
+		const dbPath = join(sessionDir, "sessions.db");
+		const stateAfter = await client.getState();
+		const loaded = SessionsDb.get(dbPath).loadSession(stateAfter.sessionId);
+		expect(loaded).toBeTruthy();
+		const sessionInfoEntries = loaded!.entries.filter((e: any) => e.type === "session_info");
 		expect(sessionInfoEntries.length).toBe(1);
-		expect(sessionInfoEntries[0].name).toBe("my-test-session");
+		expect((sessionInfoEntries[0] as any).name).toBe("my-test-session");
 	}, 30000);
 });

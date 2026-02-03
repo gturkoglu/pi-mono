@@ -7,12 +7,14 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Agent } from "@mariozechner/pi-agent-core";
 import { getModel, getOAuthApiKey, type OAuthCredentials, type OAuthProvider } from "@mariozechner/pi-ai";
+import { ENV_AGENT_DIR } from "../src/config.js";
 import { AgentSession } from "../src/core/agent-session.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { createExtensionRuntime } from "../src/core/extensions/loader.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import type { ResourceLoader } from "../src/core/resource-loader.js";
 import { SessionManager } from "../src/core/session-manager.js";
+import { SessionsDb } from "../src/core/sessions-db.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { codingTools } from "../src/core/tools/index.js";
 
@@ -197,6 +199,11 @@ export function createTestSession(options: TestSessionOptions = {}): TestSession
 	const tempDir = join(tmpdir(), `pi-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 	mkdirSync(tempDir, { recursive: true });
 
+	// Isolate the global sessions.db for this test.
+	const prevAgentDir = process.env[ENV_AGENT_DIR];
+	process.env[ENV_AGENT_DIR] = tempDir;
+	SessionsDb.closeAll();
+
 	const model = getModel("anthropic", "claude-sonnet-4-5")!;
 	const agent = new Agent({
 		getApiKey: () => API_KEY,
@@ -231,6 +238,12 @@ export function createTestSession(options: TestSessionOptions = {}): TestSession
 
 	const cleanup = () => {
 		session.dispose();
+		SessionsDb.closeAll();
+		if (prevAgentDir) {
+			process.env[ENV_AGENT_DIR] = prevAgentDir;
+		} else {
+			delete process.env[ENV_AGENT_DIR];
+		}
 		if (tempDir && existsSync(tempDir)) {
 			rmSync(tempDir, { recursive: true });
 		}

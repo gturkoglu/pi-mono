@@ -1,61 +1,37 @@
-import { writeFileSync } from "node:fs";
-import { stat } from "node:fs/promises";
+import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { SessionHeader } from "../src/core/session-manager.js";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { ENV_AGENT_DIR } from "../src/config.js";
 import { SessionManager } from "../src/core/session-manager.js";
+import { SessionsDb } from "../src/core/sessions-db.js";
 import { initTheme } from "../src/modes/interactive/theme/theme.js";
 
-function createSessionFile(path: string): void {
-	const header: SessionHeader = {
-		type: "session",
-		id: "test-session",
-		version: 3,
-		timestamp: new Date(0).toISOString(),
-		cwd: "/tmp",
-	};
-	writeFileSync(path, `${JSON.stringify(header)}\n`, "utf8");
-
-	// SessionManager only persists once it has seen at least one assistant message.
-	// Add a minimal assistant entry so subsequent appends are persisted.
-	const mgr = SessionManager.open(path);
-	mgr.appendMessage({
-		role: "assistant",
-		content: [{ type: "text", text: "hi" }],
-		api: "openai-completions",
-		provider: "openai",
-		model: "test",
-		usage: {
-			input: 1,
-			output: 1,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 2,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
-	});
-}
-
 describe("SessionInfo.modified", () => {
+	let agentDir: string;
+
 	beforeAll(() => initTheme("dark"));
 
+	beforeEach(() => {
+		agentDir = join(tmpdir(), `pi-agent-test-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+		process.env[ENV_AGENT_DIR] = agentDir;
+		SessionsDb.closeAll();
+	});
+
 	afterEach(() => {
+		SessionsDb.closeAll();
+		delete process.env[ENV_AGENT_DIR];
+		if (agentDir) {
+			rmSync(agentDir, { recursive: true, force: true });
+		}
 		vi.restoreAllMocks();
 	});
 
 	it("uses last user/assistant message timestamp instead of file mtime", async () => {
-		const filePath = join(tmpdir(), `pi-session-${Date.now()}-modified.jsonl`);
-		createSessionFile(filePath);
-
-		const before = await stat(filePath);
-		// Ensure the file mtime can differ from our message timestamp even on coarse filesystems.
-		await new Promise((r) => setTimeout(r, 10));
-
-		const mgr = SessionManager.open(filePath);
-		const msgTime = Date.now();
+		const mgr = SessionManager.create("/tmp");
+		const createdTs = new Date(mgr.getHeader()!.timestamp).getTime();
+		const msgTime = createdTs + 1000;
+		mgr.appendMessage({ role: "user", content: "hi", timestamp: createdTs });
 		mgr.appendMessage({
 			role: "assistant",
 			content: [{ type: "text", text: "later" }],
@@ -74,10 +50,10 @@ describe("SessionInfo.modified", () => {
 			timestamp: msgTime,
 		});
 
-		const sessions = await SessionManager.list("/tmp", filePath.replace(/\/[^/]+$/, ""));
-		const s = sessions.find((x) => x.path === filePath);
+		const sessions = await SessionManager.list("/tmp");
+		const s = sessions.find((x) => x.id === mgr.getSessionId());
 		expect(s).toBeDefined();
 		expect(s!.modified.getTime()).toBe(msgTime);
-		expect(s!.modified.getTime()).not.toBe(before.mtime.getTime());
+		expect(s!.modified.getTime()).not.toBe(createdTs);
 	});
 });

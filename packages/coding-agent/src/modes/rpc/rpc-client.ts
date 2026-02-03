@@ -328,12 +328,18 @@ export class RpcClient {
 		return this.getData(response);
 	}
 
+	/** Export session to JSONL. */
+	async exportJsonl(outputPath?: string): Promise<{ path: string }> {
+		const response = await this.send({ type: "export_jsonl", outputPath });
+		return this.getData(response);
+	}
+
 	/**
-	 * Switch to a different session file.
+	 * Switch to a different session (by ID).
 	 * @returns Object with `cancelled: true` if an extension cancelled the switch
 	 */
-	async switchSession(sessionPath: string): Promise<{ cancelled: boolean }> {
-		const response = await this.send({ type: "switch_session", sessionPath });
+	async switchSession(sessionId: string): Promise<{ cancelled: boolean }> {
+		const response = await this.send({ type: "switch_session", sessionId });
 		return this.getData(response);
 	}
 

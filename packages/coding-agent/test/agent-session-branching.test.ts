@@ -13,10 +13,12 @@ import { join } from "node:path";
 import { Agent } from "@mariozechner/pi-agent-core";
 import { getModel } from "@mariozechner/pi-ai";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ENV_AGENT_DIR } from "../src/config.js";
 import { AgentSession } from "../src/core/agent-session.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { SessionManager } from "../src/core/session-manager.js";
+import { SessionsDb } from "../src/core/sessions-db.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { codingTools } from "../src/core/tools/index.js";
 import { API_KEY, createTestResourceLoader } from "./utilities.js";
@@ -30,12 +32,16 @@ describe.skipIf(!API_KEY)("AgentSession forking", () => {
 		// Create temp directory for session files
 		tempDir = join(tmpdir(), `pi-branching-test-${Date.now()}`);
 		mkdirSync(tempDir, { recursive: true });
+		process.env[ENV_AGENT_DIR] = tempDir;
+		SessionsDb.closeAll();
 	});
 
 	afterEach(async () => {
 		if (session) {
 			session.dispose();
 		}
+		SessionsDb.closeAll();
+		delete process.env[ENV_AGENT_DIR];
 		if (tempDir && existsSync(tempDir)) {
 			rmSync(tempDir, { recursive: true });
 		}
@@ -92,16 +98,19 @@ describe.skipIf(!API_KEY)("AgentSession forking", () => {
 		// After forking, conversation should be empty (forked before the first message)
 		expect(session.messages.length).toBe(0);
 
-		// Session file path should be set, but file is created lazily after first assistant message
-		expect(session.sessionFile).not.toBeNull();
-		expect(existsSync(session.sessionFile!)).toBe(false);
+		const stats = session.getSessionStats();
+		expect(stats.storage).toBe("sqlite");
+		expect(stats.sessionId).toBeTruthy();
+		expect(stats.sessionsDbPath).toBeDefined();
 	});
 
 	it("should support in-memory forking in --no-session mode", async () => {
 		createSession(true);
 
 		// Verify sessions are disabled
-		expect(session.sessionFile).toBeUndefined();
+		const stats = session.getSessionStats();
+		expect(stats.storage).toBe("memory");
+		expect(stats.sessionsDbPath).toBeUndefined();
 
 		// Send one message
 		await session.prompt("Say hi");
@@ -122,8 +131,8 @@ describe.skipIf(!API_KEY)("AgentSession forking", () => {
 		// After forking, conversation should be empty
 		expect(session.messages.length).toBe(0);
 
-		// Session file should still be undefined (no file created)
-		expect(session.sessionFile).toBeUndefined();
+		// Session should still be in-memory
+		expect(session.getSessionStats().storage).toBe("memory");
 	});
 
 	it("should fork from middle of conversation", async () => {

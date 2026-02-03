@@ -25,7 +25,7 @@ import type {
 } from "@mariozechner/pi-agent-core";
 import type { AssistantMessage, ImageContent, Message, Model, TextContent } from "@mariozechner/pi-ai";
 import { isContextOverflow, modelsAreEqual, resetApiProviders, supportsXhigh } from "@mariozechner/pi-ai";
-import { getDocsPath } from "../config.js";
+import { getDocsPath, getSessionsDbPath } from "../config.js";
 import { theme } from "../modes/interactive/theme/theme.js";
 import { stripFrontmatter } from "../utils/frontmatter.js";
 import { sleep } from "../utils/sleep.js";
@@ -169,8 +169,9 @@ export interface ModelCycleResult {
 
 /** Session statistics for /session command */
 export interface SessionStats {
-	sessionFile: string | undefined;
 	sessionId: string;
+	storage: "sqlite" | "memory";
+	sessionsDbPath?: string;
 	userMessages: number;
 	assistantMessages: number;
 	toolCalls: number;
@@ -583,11 +584,6 @@ export class AgentSession {
 	/** Current follow-up mode */
 	get followUpMode(): "all" | "one-at-a-time" {
 		return this.agent.getFollowUpMode();
-	}
-
-	/** Current session file path, or undefined if sessions are disabled */
-	get sessionFile(): string | undefined {
-		return this.sessionManager.getSessionFile();
 	}
 
 	/** Current session ID */
@@ -1062,7 +1058,7 @@ export class AgentSession {
 	 * Start a new session, optionally with initial messages and parent tracking.
 	 * Clears all messages and starts a new session.
 	 * Listeners are preserved and will continue receiving events.
-	 * @param options.parentSession - Optional parent session path for tracking
+	 * @param options.parentSession - Optional parent session ID for tracking
 	 * @param options.setup - Optional callback to initialize session (e.g., append messages)
 	 * @returns true if completed, false if cancelled by extension
 	 */
@@ -1070,7 +1066,7 @@ export class AgentSession {
 		parentSession?: string;
 		setup?: (sessionManager: SessionManager) => Promise<void>;
 	}): Promise<boolean> {
-		const previousSessionFile = this.sessionFile;
+		const previousSessionId = this.sessionId;
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
 		if (this._extensionRunner?.hasHandlers("session_before_switch")) {
@@ -1108,7 +1104,7 @@ export class AgentSession {
 			await this._extensionRunner.emit({
 				type: "session_switch",
 				reason: "new",
-				previousSessionFile,
+				previousSessionId,
 			});
 		}
 
@@ -2202,20 +2198,20 @@ export class AgentSession {
 	// =========================================================================
 
 	/**
-	 * Switch to a different session file.
+	 * Switch to a different session (by ID).
 	 * Aborts current operation, loads messages, restores model/thinking.
 	 * Listeners are preserved and will continue receiving events.
 	 * @returns true if switch completed, false if cancelled by extension
 	 */
-	async switchSession(sessionPath: string): Promise<boolean> {
-		const previousSessionFile = this.sessionManager.getSessionFile();
+	async switchSession(sessionId: string): Promise<boolean> {
+		const previousSessionId = this.sessionId;
 
 		// Emit session_before_switch event (can be cancelled)
 		if (this._extensionRunner?.hasHandlers("session_before_switch")) {
 			const result = (await this._extensionRunner.emit({
 				type: "session_before_switch",
 				reason: "resume",
-				targetSessionFile: sessionPath,
+				targetSessionId: sessionId,
 			})) as SessionBeforeSwitchResult | undefined;
 
 			if (result?.cancel) {
@@ -2230,7 +2226,7 @@ export class AgentSession {
 		this._pendingNextTurnMessages = [];
 
 		// Set new session
-		this.sessionManager.setSessionFile(sessionPath);
+		this.sessionManager.openSession(sessionId);
 		this.agent.sessionId = this.sessionManager.getSessionId();
 
 		// Reload messages
@@ -2241,7 +2237,7 @@ export class AgentSession {
 			await this._extensionRunner.emit({
 				type: "session_switch",
 				reason: "resume",
-				previousSessionFile,
+				previousSessionId,
 			});
 		}
 
@@ -2288,7 +2284,7 @@ export class AgentSession {
 	 *   - cancelled: True if an extension cancelled the fork
 	 */
 	async fork(entryId: string): Promise<{ selectedText: string; cancelled: boolean }> {
-		const previousSessionFile = this.sessionFile;
+		const previousSessionId = this.sessionId;
 		const selectedEntry = this.sessionManager.getEntry(entryId);
 
 		if (!selectedEntry || selectedEntry.type !== "message" || selectedEntry.message.role !== "user") {
@@ -2329,7 +2325,7 @@ export class AgentSession {
 		if (this._extensionRunner) {
 			await this._extensionRunner.emit({
 				type: "session_fork",
-				previousSessionFile,
+				previousSessionId,
 			});
 		}
 
@@ -2599,8 +2595,9 @@ export class AgentSession {
 		}
 
 		return {
-			sessionFile: this.sessionFile,
 			sessionId: this.sessionId,
+			storage: this.sessionManager.isPersisted() ? "sqlite" : "memory",
+			sessionsDbPath: this.sessionManager.isPersisted() ? getSessionsDbPath() : undefined,
 			userMessages,
 			assistantMessages,
 			toolCalls,
@@ -2659,6 +2656,11 @@ export class AgentSession {
 			themeName,
 			toolRenderer,
 		});
+	}
+
+	/** Export the current session to JSONL. */
+	exportToJsonl(outputPath?: string): string {
+		return this.sessionManager.exportToJsonl(outputPath);
 	}
 
 	// =========================================================================

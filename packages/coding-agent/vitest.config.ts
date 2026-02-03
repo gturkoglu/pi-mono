@@ -7,7 +7,8 @@ export default defineConfig({
     testTimeout: 30000, // 30 seconds for API calls
     server: {
       deps: {
-        external: [/@silvia-odwyer\/photon-node/],
+        // Native/wasm deps that Vite shouldn't try to bundle/optimize
+        external: [/@silvia-odwyer\/photon-node/, 'better-sqlite3'],
       },
     },
   },
